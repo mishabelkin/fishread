@@ -281,6 +281,30 @@ class ReaderPlaybackTest {
     }
 
     @Test
+    fun buildSpeechSegments_splitsLongSentenceIntoSmallFollowChunks() {
+        val paragraph = (
+            "This unusually long sentence keeps adding details about the same idea without ending " +
+                "quickly because some web articles and essays contain very large paragraphs that " +
+                "would otherwise leave the visual reading position stuck near the top of a spoken " +
+                "utterance while the audio keeps moving forward through several displayed lines " +
+                "before the next punctuation mark finally gives the player a new segment."
+            )
+        val blocks = listOf(ReaderBlock(ReaderBlockType.Paragraph, paragraph))
+
+        val segments = buildSpeechSegments(blocks)
+
+        assertTrue(segments.size >= 3)
+        assertTrue(segments.all { it.text.length <= 140 })
+        assertTrue(segments.all { !it.text.first().isWhitespace() && !it.text.last().isWhitespace() })
+        segments.forEach { segment ->
+            assertEquals(paragraph.substring(segment.startOffset, segment.endOffset), segment.text)
+        }
+        segments.zipWithNext().forEach { (first, second) ->
+            assertTrue(first.endOffset <= second.startOffset)
+        }
+    }
+
+    @Test
     fun isActivePlaybackUtterance_matchesOnlyCurrentUtterance() {
         assertTrue(isActivePlaybackUtteranceForHeuristics("utt-1", "utt-1"))
         assertFalse(isActivePlaybackUtteranceForHeuristics("utt-1", "utt-2"))

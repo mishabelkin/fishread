@@ -13,8 +13,18 @@ import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
+import java.net.URI
 import java.util.Locale
 import kotlin.math.abs
+
+private val ACCESSIBILITY_REACTION_LABEL_REGEX =
+    Regex("""^(?:like|comment|reply|restack|repost|share|save)(?:\s*\(\d+\)|\s+\d+)?$""")
+private val ACCESSIBILITY_REACTION_COUNT_REGEX =
+    Regex("""^\d+\s+(?:like|likes|comment|comments|reply|replies|restack|restacks|repost|reposts)\b""")
+private val ACCESSIBILITY_SHORT_COUNT_LABEL_REGEX =
+    Regex("""^(?:\d+\s*)?(?:min read|minute read|read time)$""")
+private val ACCESSIBILITY_ECONOMIST_TERMINAL_BOX_REGEX =
+    Regex("""[\u25A0\u25AA\u25AC\u25AE\u25FC\u25FE\u2588]""")
 
 internal fun shouldResumeExistingReaderSession(state: PlaybackUiState): Boolean {
     val documentId = state.currentDocumentId?.trim().orEmpty()
@@ -382,8 +392,8 @@ class ReadAccessibilityService : AccessibilityService() {
         private const val LOG_TAG = "ReadAccessibility"
         private const val MAX_AUTO_SCROLL_STEPS = 10
         private const val MAX_STALLED_SCROLL_STEPS = 2
-        private const val SCROLL_SETTLE_DELAY_MS = 650L
-        private const val NEXT_SCROLL_DELAY_MS = 180L
+        private const val SCROLL_SETTLE_DELAY_MS = 420L
+        private const val NEXT_SCROLL_DELAY_MS = 70L
         private const val BROWSER_URL_TRACK_MAX_AGE_MS = 60_000L
         private const val BROWSER_URL_TRACK_THROTTLE_MS = 1_000L
     }
@@ -684,14 +694,24 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun finishCapture(session: AccessibilityCaptureSession) {
         activeCaptureSession = null
-        val capturedText = session.blocks.joinToString("\n\n").trim()
+        val openBlocks = if (session.sourceLabel?.let(::looksLikeBrowserOpenableUrl) == true) {
+            trimBrowserFallbackBlocks(
+                session.blocks
+                    .filter { it.isNotBlank() }
+                    .distinctBy(::normalizeAccessibilityToken),
+                    sourceLabel = session.sourceLabel
+            )
+        } else {
+            session.blocks
+        }
+        val capturedText = openBlocks.joinToString("\n\n").trim()
         if (capturedText.length < 120) {
             session.sourceLabel
                 ?.takeIf(::looksLikeBrowserOpenableUrl)
                 ?.let { fallbackUrl ->
                     val fallbackCapture = buildBrowserFallbackCaptureFromBlocks(
                         currentUrl = fallbackUrl,
-                        blocks = session.blocks
+                        blocks = openBlocks
                     )
                     startActivity(
                         ReaderAccessibilityIntents.createOpenUrlIntent(
@@ -707,7 +727,7 @@ class ReadAccessibilityService : AccessibilityService() {
             return
         }
 
-        val title = session.blocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
+        val title = openBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
         startActivity(
             ReaderAccessibilityIntents.createOpenCapturedTextIntent(
                 context = this,
@@ -728,7 +748,8 @@ class ReadAccessibilityService : AccessibilityService() {
         val visibleBlocks = try {
             trimBrowserFallbackBlocks(
                 extractCapturedBlocks(contentRoot ?: root, visibleOnly = true)
-                    .distinctBy(::normalizeAccessibilityToken)
+                    .distinctBy(::normalizeAccessibilityToken),
+                    sourceLabel = currentUrl
             )
         } finally {
             contentRoot?.recycle()
@@ -743,7 +764,8 @@ class ReadAccessibilityService : AccessibilityService() {
         val sessionSnapshotBlocks = trimBrowserFallbackBlocks(
             sessionBlocks
                 .filter { it.isNotBlank() }
-                .distinctBy(::normalizeAccessibilityToken)
+                .distinctBy(::normalizeAccessibilityToken),
+                sourceLabel = currentUrl
         )
         val sessionCapture = buildBrowserFallbackCaptureFromBlocks(currentUrl, sessionSnapshotBlocks)
 
@@ -760,7 +782,8 @@ class ReadAccessibilityService : AccessibilityService() {
         val trimmedBlocks = trimBrowserFallbackBlocks(
             blocks
                 .filter { it.isNotBlank() }
-                .distinctBy(::normalizeAccessibilityToken)
+                .distinctBy(::normalizeAccessibilityToken),
+                sourceLabel = currentUrl
         )
         return normalizeBrowserOpenFallbackCapture(
             text = trimmedBlocks.joinToString("\n\n").trim(),
@@ -945,6 +968,9 @@ class ReadAccessibilityService : AccessibilityService() {
         if (normalized.length <= 32 && lower in noisyExactLabels) {
             return false
         }
+        if (looksLikeAccessibilityUiJunkText(normalized)) {
+            return false
+        }
 
         val noisyPrefixLabels = listOf(
             "privacy", "terms", "cookie", "advertisement", "related", "recommended",
@@ -1109,21 +1135,60 @@ class ReadAccessibilityService : AccessibilityService() {
     }
 }
 
-internal fun trimBrowserFallbackBlocks(blocks: List<String>): List<String> {
+internal fun trimBrowserFallbackBlocks(
+    blocks: List<String>,
+    sourceLabel: String? = null
+): List<String> {
     if (blocks.isEmpty()) {
         return emptyList()
     }
 
     val startIndex = findBrowserFallbackStartIndex(blocks)
     val afterStart = blocks.drop(startIndex)
-    val trailingBoundaryIndex = afterStart.indexOfFirst(::looksLikeBrowserFallbackBoundaryBlock)
-    val trimmed = if (trailingBoundaryIndex >= 0) {
-        afterStart.take(trailingBoundaryIndex)
-    } else {
-        afterStart
+    val trimmed = mutableListOf<String>()
+    var bodyStarted = false
+
+    for (block in afterStart) {
+        var normalized = block.replace(Regex("\\s+"), " ").trim()
+        val terminalBoxTrim = trimEconomistAccessibilityTerminalBoxAndTail(normalized, sourceLabel)
+        normalized = terminalBoxTrim.text
+        if (normalized.isBlank()) {
+            if (terminalBoxTrim.foundTerminalBox) {
+                break
+            }
+            continue
+        }
+
+        when (
+            classifyArticleChromeBlock(
+                text = normalized,
+                blockType = ReaderBlockType.Paragraph,
+                bodyStarted = bodyStarted,
+                source = ArticleChromeSource.ACCESSIBILITY,
+                sourceLabel = sourceLabel
+            ).type
+        ) {
+            ArticleChromeDecisionType.STOP_TERMINAL_TAIL -> break
+            ArticleChromeDecisionType.SKIP_INLINE_CHROME,
+            ArticleChromeDecisionType.DROP_UNSAFE_JUNK -> continue
+            ArticleChromeDecisionType.KEEP_ARTICLE -> Unit
+        }
+
+        trimmed += normalized
+        val trimmedIndex = trimmed.lastIndex
+        if (
+            !looksLikeBrowserFallbackIntroBlock(normalized, trimmedIndex) &&
+            looksLikeBrowserFallbackBodyBlock(normalized)
+        ) {
+            bodyStarted = true
+        }
+
+        if (terminalBoxTrim.foundTerminalBox) {
+            break
+        }
     }
 
-    return trimmed.ifEmpty { blocks }
+    return trimmed
 }
 
 private fun findBrowserFallbackStartIndex(blocks: List<String>): Int {
@@ -1199,10 +1264,9 @@ private fun looksLikeBrowserChromeTitleText(lower: String): Boolean {
 private fun looksLikeBrowserFallbackSubtitle(text: String): Boolean {
     val normalized = text.replace(Regex("\\s+"), " ").trim()
     val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
-    return normalized.length in 20..160 &&
-        wordCount in 4..22 &&
-        !looksLikeBrowserFallbackMetadata(normalized) &&
-        !looksLikeBrowserFallbackParagraph(normalized)
+    return normalized.length in 20..220 &&
+        wordCount in 4..30 &&
+        !looksLikeBrowserFallbackMetadata(normalized)
 }
 
 private fun looksLikeBrowserFallbackMetadata(text: String): Boolean {
@@ -1228,6 +1292,128 @@ private fun looksLikeBrowserFallbackParagraph(text: String): Boolean {
     return normalized.length >= 120 || wordCount >= 20
 }
 
+private fun looksLikeBrowserFallbackBodyBlock(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    if (
+        normalized.isBlank() ||
+        looksLikeBrowserFallbackMetadata(normalized) ||
+        looksLikeCapturedTitle(normalized)
+    ) {
+        return false
+    }
+
+    val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
+    return looksLikeBrowserFallbackParagraph(normalized) ||
+        (
+            normalized.length >= 80 &&
+                wordCount >= 12 &&
+                normalized.any { it.isLowerCase() } &&
+                (normalized.contains('.') || normalized.contains(',') || normalized.contains(';') || normalized.contains(':'))
+            )
+}
+
+private fun looksLikeBrowserFallbackIntroBlock(text: String, blockIndex: Int): Boolean {
+    if (blockIndex > 2) {
+        return false
+    }
+
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    return looksLikeCapturedTitle(normalized) ||
+        looksLikeBrowserFallbackMetadata(normalized) ||
+        looksLikeBrowserFallbackSubtitle(normalized)
+}
+
+private fun looksLikeBrowserFallbackSkippableChromeBlock(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    val lower = normalized.lowercase(Locale.US)
+    if (looksLikeSubstackBrowserChromeBlock(normalized)) {
+        return true
+    }
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
+        return true
+    }
+
+    if (lower == "media" || lower == "credit..." || lower == "credit") {
+        return true
+    }
+
+    val chromePrefixes = listOf(
+        "skip to site index",
+        "new york times homepage",
+        "site index",
+        "site information navigation",
+        "social media share buttons",
+        "listen ·",
+        "listen ",
+        "give the times",
+        "see more on:",
+        "contact us",
+        "site map",
+        "subscriptions",
+        "skip advertisement",
+        "t brand studio",
+        "nytco",
+        "ready for more?"
+    )
+    if (chromePrefixes.any { lower == it || lower.startsWith(it) }) {
+        return true
+    }
+
+    val chromeFragments = listOf(
+        " skip to site index ",
+        " new york times homepage ",
+        " social media share buttons",
+        " site information navigation",
+        " skip advertisement",
+        " t brand studio ",
+        " nytco "
+    )
+    return chromeFragments.any { lower.contains(it) }
+}
+
+private fun looksLikeSubstackBrowserChromeBlock(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    if (normalized.isBlank() || normalized.length > 520) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    if (lower == "ready for more?" || lower == "tabs" || lower == "top" || lower == "latest") {
+        return true
+    }
+
+    val avatarMentions = Regex("""(?:'|â€™|’)?s avatar\b|\bavatar\b""", RegexOption.IGNORE_CASE)
+        .findAll(normalized)
+        .count()
+    if (avatarMentions >= 2) {
+        return true
+    }
+
+    val recommendationTokens = listOf(
+        " ready for more",
+        " tabs ",
+        " top ",
+        " latest ",
+        " substack ",
+        " start your substack"
+    )
+    if (avatarMentions >= 1 && recommendationTokens.count { lower.contains(it) } >= 1) {
+        return true
+    }
+
+    val authorCardPattern = Regex(
+        """^by\s+[A-Z][\p{L}'â€™’.-]+(?:\s+[A-Z][\p{L}'â€™’.-]+){0,3}\b"""
+    )
+    val normalizedAuthorCard = normalized.replaceFirstChar { it.lowercase(Locale.US) }
+    return authorCardPattern.containsMatchIn(normalizedAuthorCard) &&
+        (
+            lower.contains("all the rest is commentary") ||
+                lower.contains("substack") ||
+                lower.contains("avatar") ||
+                lower.contains("p(a|b)")
+            )
+}
+
 private fun looksLikeBrowserFallbackBoundaryBlock(text: String): Boolean {
     val normalized = text.replace(Regex("\\s+"), " ").trim().lowercase(Locale.US)
     if (normalized.isBlank()) {
@@ -1237,7 +1423,10 @@ private fun looksLikeBrowserFallbackBoundaryBlock(text: String): Boolean {
     if (normalized.startsWith("comment by ") || normalized.startsWith("reply by ")) {
         return true
     }
-    if (Regex("""^\d+\s+repl(?:y|ies)\b""").containsMatchIn(normalized)) {
+    if (ACCESSIBILITY_REACTION_COUNT_REGEX.containsMatchIn(normalized)) {
+        return true
+    }
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
         return true
     }
 
@@ -1246,11 +1435,71 @@ private fun looksLikeBrowserFallbackBoundaryBlock(text: String): Boolean {
         "select discussion type",
         "post preview for",
         "start your substack",
+        "read distraction-free on",
+        "listen to this post",
+        "jot something down",
+        "view comments",
+        "view comment",
+        "social media share buttons",
+        "site index",
+        "site information navigation",
+        "skip to site index",
+        "skip advertisement",
+        "new york times homepage",
+        "listen ·",
+        "give the times",
+        "see more on:",
+        "contact us",
+        "site map",
+        "subscriptions",
+        "t brand studio",
+        "nytco",
+        "comment by",
+        "reply by",
         "leave a comment",
         "add a comment",
         "see all comments"
     )
     return markers.any { marker -> normalized == marker || normalized.startsWith("$marker ") || normalized.contains(marker) }
+}
+
+private fun looksLikeBrowserFallbackTerminalBoundaryBlock(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim().lowercase(Locale.US)
+    if (normalized.isBlank()) {
+        return false
+    }
+
+    if (normalized.startsWith("comment by ") || normalized.startsWith("reply by ")) {
+        return true
+    }
+
+    val terminalPrefixes = listOf(
+        "discussion about this post",
+        "join the discussion",
+        "start the conversation",
+        "contact us",
+        "site map",
+        "site index",
+        "site information",
+        "subscriptions",
+        "skip advertisement",
+        "see more on:",
+        "t brand studio",
+        "nytco"
+    )
+    if (terminalPrefixes.any { normalized == it || normalized.startsWith(it) }) {
+        return true
+    }
+
+    val terminalTokens = listOf(
+        "contact us",
+        "site map",
+        "subscriptions",
+        "skip advertisement",
+        "privacy policy",
+        "terms of service"
+    )
+    return terminalTokens.count { normalized.contains(it) } >= 2
 }
 
 private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
@@ -1264,7 +1513,7 @@ private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
         "back", "share", "reply", "comment", "comments", "menu", "search", "home", "next",
         "previous", "open", "close", "save", "follow", "subscribe", "like", "repost"
     )
-    if (lower in blockedLabels) {
+    if (lower in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
 
@@ -1297,7 +1546,7 @@ private fun looksLikeInlineArticleAccessibilityText(text: String): Boolean {
         "previous", "open", "close", "save", "follow", "subscribe", "like", "repost",
         "related", "recommended", "more", "view all"
     )
-    if (lower in blockedLabels) {
+    if (lower in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
 
@@ -1647,6 +1896,9 @@ internal fun looksLikeNoisyAccessibilityBlock(block: AccessibilityTextBlock): Bo
     if (badPatterns.any { lower == it || lower.startsWith("$it ") }) {
         return true
     }
+    if (looksLikeAccessibilityUiJunkText(text)) {
+        return true
+    }
 
     if (block.packageName.lowercase(Locale.US).contains("systemui")) {
         return true
@@ -1739,6 +1991,9 @@ private fun shouldKeepAccessibilityBlock(
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
     val width = (current.right - current.left).coerceAtLeast(0)
     val leftDelta = abs(current.left - anchorLeft)
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
+        return false
+    }
     val inlineNoiseBetweenParagraphs =
         previous != null &&
             next != null &&
@@ -1788,21 +2043,187 @@ private fun isSubstantialAccessibilityBlock(block: AccessibilityTextBlock): Bool
 
 private fun shouldKeepLeadingAccessibilityBlock(block: AccessibilityTextBlock): Boolean {
     val normalized = block.text.replace(Regex("\\s+"), " ").trim()
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
+        return false
+    }
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
     return block.isHeading || looksLikeCapturedTitle(normalized) || (normalized.length >= 40 && wordCount >= 6 && !block.isClickable)
 }
 
 private fun shouldKeepTrailingAccessibilityBlock(block: AccessibilityTextBlock): Boolean {
     val normalized = block.text.replace(Regex("\\s+"), " ").trim()
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
+        return false
+    }
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
     return !block.isClickable && (normalized.length >= 60 || wordCount >= 10)
 }
 
 private fun looksLikeSeparateUiBlock(text: String): Boolean {
     val lower = text.lowercase(Locale.US).trim()
+    if (looksLikeAccessibilityUiJunkText(text)) {
+        return true
+    }
     return listOf(
         "share", "reply", "comment", "menu", "search", "home", "back", "next", "previous"
     ).any { lower == it }
+}
+
+private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    if (normalized.isBlank() || normalized.length > 180) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val exactLabels = setOf(
+        "comments", "comment", "replies", "reply", "restacks", "restack", "likes", "like",
+        "reposts", "repost", "share", "save", "subscribe", "select discussion type", "open in app",
+        "jot something down", "discussion about this post", "read in app", "open in the app",
+        "media", "credit", "credit...", "site index", "site map", "give the times", "skip advertisement"
+    )
+    if (lower in exactLabels) {
+        return true
+    }
+
+    val prefixLabels = listOf(
+        "view comments",
+        "view comment",
+        "comment by ",
+        "reply by ",
+        "post preview for ",
+        "start your substack",
+        "read distraction-free on",
+        "listen to this post",
+        "listen in the app",
+        "read in the app",
+        "listen ·",
+        "share this",
+        "share article",
+        "social media share buttons",
+        "copy link",
+        "leave a comment",
+        "add a comment",
+        "show more replies",
+        "see all comments",
+        "join the discussion",
+        "start the conversation",
+        "skip to site index",
+        "new york times homepage",
+        "site information navigation",
+        "give the times",
+        "see more on:",
+        "contact us",
+        "site map",
+        "subscriptions",
+        "t brand studio",
+        "nytco",
+        "photo by ",
+        "photograph by ",
+        "photo illustration by ",
+        "image credit",
+        "photo credit",
+        "illustration by ",
+        "video by ",
+        "source: "
+    )
+    if (prefixLabels.any { lower.startsWith(it) }) {
+        return true
+    }
+
+    if (lower.startsWith("view ") && lower.contains(" profile")) {
+        return true
+    }
+
+    if (ACCESSIBILITY_REACTION_LABEL_REGEX.matches(lower)) {
+        return true
+    }
+
+    if (ACCESSIBILITY_REACTION_COUNT_REGEX.containsMatchIn(lower)) {
+        return true
+    }
+
+    if (ACCESSIBILITY_SHORT_COUNT_LABEL_REGEX.matches(lower)) {
+        return true
+    }
+
+    if (looksLikeAccessibilityMediaCreditOrCaption(normalized)) {
+        return true
+    }
+
+    return false
+}
+
+private fun looksLikeAccessibilityMediaCreditOrCaption(text: String): Boolean {
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    if (normalized.length > 220) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val mediaCreditMarkers = listOf(
+        "getty images",
+        "ap photo",
+        "associated press photo",
+        "bloomberg via getty",
+        "image via",
+        "photo courtesy",
+        "courtesy of"
+    )
+    if (mediaCreditMarkers.any { lower.contains(it) }) {
+        return true
+    }
+
+    return lower.startsWith("caption:") ||
+        lower.startsWith("image:") ||
+        lower.startsWith("credit:") ||
+        lower.startsWith("credits:") ||
+        lower.startsWith("source:") ||
+        lower.contains(" photo credit ") ||
+        lower.contains(" image credit ") ||
+        lower.endsWith(" / getty images") ||
+        lower.endsWith(" - getty images")
+}
+
+private data class AccessibilityTerminalBoxTrim(
+    val text: String,
+    val foundTerminalBox: Boolean
+)
+
+private fun trimEconomistAccessibilityTerminalBoxAndTail(
+    text: String,
+    sourceLabel: String?
+): AccessibilityTerminalBoxTrim {
+    if (!isEconomistAccessibilitySource(sourceLabel)) {
+        return AccessibilityTerminalBoxTrim(text, foundTerminalBox = false)
+    }
+
+    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    val lower = normalized.lowercase(Locale.US)
+    if (lower in setOf("black rectangle", "black square", "black box")) {
+        return AccessibilityTerminalBoxTrim("", foundTerminalBox = true)
+    }
+
+    val match = ACCESSIBILITY_ECONOMIST_TERMINAL_BOX_REGEX.find(normalized)
+        ?: return AccessibilityTerminalBoxTrim(text, foundTerminalBox = false)
+    return AccessibilityTerminalBoxTrim(
+        text = normalized.substring(0, match.range.first).trim(),
+        foundTerminalBox = true
+    )
+}
+
+private fun isEconomistAccessibilitySource(sourceLabel: String?): Boolean {
+    val normalized = sourceLabel?.lowercase(Locale.US).orEmpty()
+    if (normalized.isBlank()) {
+        return false
+    }
+    val host = runCatching { URI(sourceLabel).host?.lowercase(Locale.US).orEmpty() }
+        .getOrDefault("")
+    return host == "economist.com" ||
+        host.endsWith(".economist.com") ||
+        host == "theeconomist.com" ||
+        host.endsWith(".theeconomist.com") ||
+        normalized.contains("economist.com/")
 }
 
 internal fun normalizeAccessibilityToken(text: String): String {

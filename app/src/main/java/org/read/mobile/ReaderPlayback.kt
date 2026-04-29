@@ -28,6 +28,7 @@ data class SpeechSegment(
 )
 
 private const val ESTIMATED_TTS_WORDS_PER_MINUTE_AT_1X = 170f
+private const val MAX_SPEECH_SEGMENT_CHARS = 140
 
 object ReaderPlaybackStore {
     private val lock = Any()
@@ -522,7 +523,7 @@ private data class SpeechSlice(
 
 private fun splitParagraphForSpeech(
     text: String,
-    maxChunkLength: Int = 260
+    maxChunkLength: Int = MAX_SPEECH_SEGMENT_CHARS
 ): List<SpeechSlice> {
     val normalized = text.replace(Regex("\\s+"), " ").trim()
     if (normalized.isBlank()) {
@@ -599,41 +600,75 @@ private fun splitOversizedSentence(
         .toList()
 
     if (clauses.size <= 1) {
-        return sentence.text.chunked(maxChunkLength)
-            .mapIndexedNotNull { index, part ->
-                val trimmed = part.trim()
-                if (trimmed.isBlank()) {
-                    null
-                } else {
-                    val start = sentence.startOffset + index * maxChunkLength
-                    SpeechSlice(
-                        text = trimmed,
-                        startOffset = start,
-                        endOffset = (start + trimmed.length).coerceAtMost(sentence.endOffset)
-                    )
-                }
-        }
+        return splitSpeechSliceByLength(sentence, maxChunkLength)
     }
 
     return clauses.flatMap { clause ->
         if (clause.text.length > maxChunkLength) {
-            clause.text.chunked(maxChunkLength).mapIndexedNotNull { index, part ->
-                val trimmed = part.trim()
-                if (trimmed.isBlank()) {
-                    null
-                } else {
-                    val start = clause.startOffset + index * maxChunkLength
-                    SpeechSlice(
-                        text = trimmed,
-                        startOffset = start,
-                        endOffset = (start + trimmed.length).coerceAtMost(clause.endOffset)
-                    )
-                }
-            }
+            splitSpeechSliceByLength(clause, maxChunkLength)
         } else {
             listOf(clause)
         }
     }.ifEmpty { listOf(sentence) }
+}
+
+private fun splitSpeechSliceByLength(
+    slice: SpeechSlice,
+    maxChunkLength: Int
+): List<SpeechSlice> {
+    if (slice.text.length <= maxChunkLength) {
+        return listOf(slice)
+    }
+
+    val chunks = mutableListOf<SpeechSlice>()
+    var index = 0
+    while (index < slice.text.length) {
+        while (index < slice.text.length && slice.text[index].isWhitespace()) {
+            index++
+        }
+        if (index >= slice.text.length) {
+            break
+        }
+
+        val hardEnd = (index + maxChunkLength).coerceAtMost(slice.text.length)
+        val end = preferredSpeechChunkEnd(slice.text, index, hardEnd, maxChunkLength)
+        val rawChunk = slice.text.substring(index, end)
+        val trimmedChunk = rawChunk.trimEnd()
+        if (trimmedChunk.isNotBlank()) {
+            chunks += SpeechSlice(
+                text = trimmedChunk,
+                startOffset = slice.startOffset + index,
+                endOffset = (slice.startOffset + index + trimmedChunk.length).coerceAtMost(slice.endOffset)
+            )
+        }
+        index = if (end > index) end else hardEnd
+    }
+
+    return chunks.ifEmpty { listOf(slice) }
+}
+
+private fun preferredSpeechChunkEnd(
+    text: String,
+    start: Int,
+    hardEnd: Int,
+    maxChunkLength: Int
+): Int {
+    if (hardEnd >= text.length) {
+        return hardEnd
+    }
+
+    val earliestBreak = (start + maxChunkLength * 3 / 5).coerceAtMost(hardEnd)
+    for (index in hardEnd - 1 downTo earliestBreak) {
+        val char = text[index]
+        if (char.isWhitespace()) {
+            return index
+        }
+        if (char == ',' || char == ';' || char == ':') {
+            return index + 1
+        }
+    }
+
+    return hardEnd
 }
 
 private fun cleanSpeechTextForPlayback(text: String): String {

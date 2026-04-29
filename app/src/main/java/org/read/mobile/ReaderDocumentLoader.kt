@@ -33,6 +33,14 @@ import java.util.concurrent.atomic.AtomicReference
 
 private val PDF_SELECTION_SUSPICIOUS_FRAGMENT_REGEX =
     Regex("""\b(?:con|de|inter|multi|non|pre|pro|re|sub|super|ti)-[a-z]{4,}\b""")
+private val WEB_REACTION_LABEL_REGEX =
+    Regex("""^(?:like|comment|reply|restack|repost|share|save)(?:\s*\(\d+\)|\s+\d+)?$""")
+private val WEB_REACTION_COUNT_REGEX =
+    Regex("""^\d+\s+(?:like|likes|comment|comments|reply|replies|restack|restacks|repost|reposts)\b""")
+private val WEB_SHORT_READ_TIME_REGEX =
+    Regex("""^(?:\d+\s*)?(?:min read|minute read|read time)$""")
+private val WEB_ECONOMIST_TERMINAL_BOX_REGEX =
+    Regex("""[\u25A0\u25AA\u25AC\u25AE\u25FC\u25FE\u2588]""")
 private val PDF_SELECTION_ARXIV_HEADER_REGEX =
     Regex(
         """arxiv:\d{4}\.\d{4,5}(?:v\d+)?\s+\[[^\]]+\]\s+\d{1,2}\s+[a-z]{3}\s+\d{4}""",
@@ -96,8 +104,9 @@ internal fun looksLikeNoisyWebContainerForHeuristics(element: Element): Boolean 
         "nav", "menu", "footer", "header", "sidebar", "share", "social", "cookie",
         "consent", "banner", "promo", "newsletter", "comment", "comments", "discussion",
         "related", "recommended", "breadcrumb", "toolbar", "pagination", "subscribe",
-        "modal", "popup", "outbrain", "taboola", "rail", "masthead", "safeframe",
-        "doubleclick", "googlesyndication", "advert", "advertisement", "ad slot"
+        "subscription", "modal", "popup", "outbrain", "taboola", "rail", "masthead", "safeframe",
+        "doubleclick", "googlesyndication", "advert", "advertisement", "ad slot",
+        "figcaption", "caption", "photo credit", "image credit", "media credit"
     )
 
     return noisyPhrases.any { webMarkerContainsPhrase(marker, it) }
@@ -355,7 +364,8 @@ internal fun looksLikeUnknownHostFailureForHeuristics(error: Throwable): Boolean
 internal fun cleanupExtractedWebBlocksForHeuristics(
     blocks: List<ReaderBlock>,
     titleText: String,
-    metadataTexts: List<String> = emptyList()
+    metadataTexts: List<String> = emptyList(),
+    sourceLabel: String? = null
 ): List<ReaderBlock> {
     if (blocks.isEmpty()) {
         return emptyList()
@@ -372,11 +382,21 @@ internal fun cleanupExtractedWebBlocksForHeuristics(
     val cleaned = mutableListOf<ReaderBlock>()
     val seen = linkedSetOf<String>()
     var startedContent = false
+    var stoppedContent = false
 
     blocks.forEach { block ->
-        val normalizedText = stripInlineWebBoilerplateFragments(
+        if (stoppedContent) {
+            return@forEach
+        }
+
+        var normalizedText = stripInlineWebBoilerplateFragments(
             normalizeWebBlockTextForHeuristics(block.text)
         )
+        val terminalBoxTrim = stripEconomistTerminalBoxAndTail(normalizedText, sourceLabel)
+        normalizedText = terminalBoxTrim.text
+        if (terminalBoxTrim.foundTerminalBox) {
+            stoppedContent = true
+        }
         if (normalizedText.isBlank()) {
             return@forEach
         }
@@ -395,11 +415,32 @@ internal fun cleanupExtractedWebBlocksForHeuristics(
             return@forEach
         }
 
-        if (looksLikeWebBoilerplateTextForHeuristics(normalizedText, normalizedType)) {
-            return@forEach
+        when (
+            classifyArticleChromeBlock(
+                text = normalizedText,
+                blockType = normalizedType,
+                bodyStarted = startedContent,
+                source = ArticleChromeSource.DOM,
+                sourceLabel = sourceLabel
+            ).type
+        ) {
+            ArticleChromeDecisionType.STOP_TERMINAL_TAIL -> {
+                stoppedContent = true
+                return@forEach
+            }
+            ArticleChromeDecisionType.SKIP_INLINE_CHROME,
+            ArticleChromeDecisionType.DROP_UNSAFE_JUNK -> return@forEach
+            ArticleChromeDecisionType.KEEP_ARTICLE -> Unit
         }
 
         if (shouldStopWebFlowForHeuristics(normalizedText, normalizedType)) {
+            if (startedContent) {
+                stoppedContent = true
+            }
+            return@forEach
+        }
+
+        if (looksLikeWebBoilerplateTextForHeuristics(normalizedText, normalizedType)) {
             return@forEach
         }
 
@@ -455,6 +496,128 @@ private fun stripInlineWebBoilerplateFragments(text: String): String {
     return current.trim()
 }
 
+private data class WebTerminalBoxTrim(
+    val text: String,
+    val foundTerminalBox: Boolean
+)
+
+private fun stripEconomistTerminalBoxAndTail(
+    text: String,
+    sourceLabel: String?
+): WebTerminalBoxTrim {
+    if (!isEconomistSourceForHeuristics(sourceLabel)) {
+        return WebTerminalBoxTrim(text, foundTerminalBox = false)
+    }
+
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    val lower = normalized.lowercase(Locale.US)
+    if (lower in setOf("black rectangle", "black square", "black box")) {
+        return WebTerminalBoxTrim("", foundTerminalBox = true)
+    }
+
+    val match = WEB_ECONOMIST_TERMINAL_BOX_REGEX.find(normalized)
+        ?: return WebTerminalBoxTrim(text, foundTerminalBox = false)
+    return WebTerminalBoxTrim(
+        text = normalized.substring(0, match.range.first).trim(),
+        foundTerminalBox = true
+    )
+}
+
+private fun isEconomistSourceForHeuristics(sourceLabel: String?): Boolean {
+    val normalized = sourceLabel?.lowercase(Locale.US).orEmpty()
+    if (normalized.isBlank()) {
+        return false
+    }
+    val host = runCatching { URI(sourceLabel).host?.lowercase(Locale.US).orEmpty() }
+        .getOrDefault("")
+    return host == "economist.com" ||
+        host.endsWith(".economist.com") ||
+        host == "theeconomist.com" ||
+        host.endsWith(".theeconomist.com") ||
+        normalized.contains("economist.com/")
+}
+
+private fun removeEconomistTerminalBoxTail(container: Element, sourceLabel: String?) {
+    if (!isEconomistSourceForHeuristics(sourceLabel)) {
+        return
+    }
+
+    val terminalElement = container.getAllElements()
+        .drop(1)
+        .firstOrNull { element ->
+            val ownText = normalizeWebBlockTextForHeuristics(element.ownText())
+            stripEconomistTerminalBoxAndTail(ownText, sourceLabel).foundTerminalBox
+        } ?: return
+
+    var current: Element? = terminalElement
+    while (current != null && current !== container) {
+        current.nextElementSiblings().forEach { sibling -> sibling.remove() }
+        current = current.parent()
+    }
+
+    val terminalTrim = stripEconomistTerminalBoxAndTail(
+        normalizeWebBlockTextForHeuristics(terminalElement.ownText()),
+        sourceLabel
+    )
+    if (terminalTrim.text.isBlank()) {
+        terminalElement.remove()
+    } else {
+        terminalElement.text(terminalTrim.text)
+    }
+}
+
+private fun removeWebTerminalFooterTail(container: Element) {
+    val terminalElement = container.getAllElements()
+        .drop(1)
+        .firstOrNull { element ->
+            val ownText = normalizeWebBlockTextForHeuristics(element.ownText())
+            ownText.isNotBlank() &&
+                looksLikeWebFooterTailLine(ownText) &&
+                hasSubstantialWebBodyBeforeElement(element, container)
+        } ?: return
+
+    var current: Element? = terminalElement
+    while (current != null && current !== container) {
+        current.nextElementSiblings().forEach { sibling -> sibling.remove() }
+        current = current.parent()
+    }
+    terminalElement.remove()
+}
+
+private fun hasSubstantialWebBodyBeforeElement(
+    element: Element,
+    container: Element
+): Boolean {
+    var current: Element? = element
+    while (current != null && current !== container) {
+        if (current.previousElementSiblings().any { sibling ->
+                looksLikeWebFooterTrimBodyText(normalizeWebBlockTextForHeuristics(sibling.text()))
+            }
+        ) {
+            return true
+        }
+        current = current.parent()
+    }
+    return false
+}
+
+private fun looksLikeWebFooterTrimBodyText(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (
+        normalized.isBlank() ||
+        looksLikeWebSocialOrCommentJunkLine(normalized) ||
+        looksLikeWebFooterTailLine(normalized)
+    ) {
+        return false
+    }
+
+    val wordCount = normalized.split(Regex("""\s+""")).count { it.isNotBlank() }
+    return normalized.length >= 80 &&
+        wordCount >= 12 &&
+        normalized.any { it.isLowerCase() } &&
+        (normalized.contains('.') || normalized.contains(',') || normalized.contains(';') || normalized.contains(':'))
+}
+
 private fun dedupeWebDebugLinks(links: List<WebExtractionDebugLink>): List<WebExtractionDebugLink> {
     val seen = linkedSetOf<String>()
     return links.filter { link ->
@@ -471,7 +634,8 @@ private fun mergeWebDebugLinks(
 private fun cleanupExtractedWebDebugBlocksForHeuristics(
     blocks: List<WebExtractionDebugBlock>,
     titleText: String,
-    metadataTexts: List<String> = emptyList()
+    metadataTexts: List<String> = emptyList(),
+    sourceLabel: String? = null
 ): List<WebExtractionDebugBlock> {
     if (blocks.isEmpty()) {
         return emptyList()
@@ -488,11 +652,21 @@ private fun cleanupExtractedWebDebugBlocksForHeuristics(
     val cleaned = mutableListOf<WebExtractionDebugBlock>()
     val seen = linkedSetOf<String>()
     var startedContent = false
+    var stoppedContent = false
 
     blocks.forEach { block ->
-        val normalizedText = stripInlineWebBoilerplateFragments(
+        if (stoppedContent) {
+            return@forEach
+        }
+
+        var normalizedText = stripInlineWebBoilerplateFragments(
             normalizeWebBlockTextForHeuristics(block.text)
         )
+        val terminalBoxTrim = stripEconomistTerminalBoxAndTail(normalizedText, sourceLabel)
+        normalizedText = terminalBoxTrim.text
+        if (terminalBoxTrim.foundTerminalBox) {
+            stoppedContent = true
+        }
         if (normalizedText.isBlank()) {
             return@forEach
         }
@@ -511,11 +685,32 @@ private fun cleanupExtractedWebDebugBlocksForHeuristics(
             return@forEach
         }
 
-        if (looksLikeWebBoilerplateTextForHeuristics(normalizedText, normalizedType)) {
-            return@forEach
+        when (
+            classifyArticleChromeBlock(
+                text = normalizedText,
+                blockType = normalizedType,
+                bodyStarted = startedContent,
+                source = ArticleChromeSource.DOM,
+                sourceLabel = sourceLabel
+            ).type
+        ) {
+            ArticleChromeDecisionType.STOP_TERMINAL_TAIL -> {
+                stoppedContent = true
+                return@forEach
+            }
+            ArticleChromeDecisionType.SKIP_INLINE_CHROME,
+            ArticleChromeDecisionType.DROP_UNSAFE_JUNK -> return@forEach
+            ArticleChromeDecisionType.KEEP_ARTICLE -> Unit
         }
 
         if (shouldStopWebFlowForHeuristics(normalizedText, normalizedType)) {
+            if (startedContent) {
+                stoppedContent = true
+            }
+            return@forEach
+        }
+
+        if (looksLikeWebBoilerplateTextForHeuristics(normalizedText, normalizedType)) {
             return@forEach
         }
 
@@ -611,11 +806,19 @@ private fun shouldRemoveInlineWebUiElement(element: Element): Boolean {
     )
 
     val utilityLike = ownText.isNotBlank() && (
-        looksLikeSocialShareLine(ownText) ||
+        classifyArticleChromeBlock(
+            text = ownText,
+            blockType = ReaderBlockType.Paragraph,
+            bodyStarted = false,
+            source = ArticleChromeSource.DOM
+        ).shouldSkip ||
+            looksLikeSocialShareLine(ownText) ||
+            looksLikeWebSocialOrCommentJunkLine(ownText) ||
+            looksLikeSubstackProfileOrRecommendationChrome(ownText) ||
             looksLikeActionOrUtilityLine(ownText, ReaderBlockType.Paragraph) ||
             looksLikeSiteInfoLine(ownText) ||
             looksLikeAdTechOrPromoLine(ownText, ReaderBlockType.Paragraph) ||
-            looksLikeStandaloneMediaCredit(ownText, ReaderBlockType.Paragraph)
+            looksLikeStandaloneMediaCaptionOrCredit(ownText, ReaderBlockType.Paragraph)
         )
     if (utilityLike && ownText.length <= 260) {
         return true
@@ -771,6 +974,29 @@ private fun looksLikeWebBoilerplateTextForHeuristics(
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
     val shortText = normalized.length <= 180
 
+    if (
+        classifyArticleChromeBlock(
+            text = normalized,
+            blockType = blockType,
+            bodyStarted = false,
+            source = ArticleChromeSource.DOM
+        ).type != ArticleChromeDecisionType.KEEP_ARTICLE
+    ) {
+        return true
+    }
+
+    if (looksLikeWebSocialOrCommentJunkLine(normalized)) {
+        return true
+    }
+
+    if (looksLikeSubstackProfileOrRecommendationChrome(normalized)) {
+        return true
+    }
+
+    if (looksLikeStandaloneMediaCaptionOrCredit(normalized, blockType)) {
+        return true
+    }
+
     val hardPrefixes = listOf(
         "share this",
         "share article",
@@ -895,6 +1121,10 @@ private fun shouldStopWebFlowForHeuristics(
 ): Boolean {
     val lower = normalizeWebBlockTextForHeuristics(text).lowercase(Locale.US)
 
+    if (looksLikeTerminalWebTailMarker(text, blockType)) {
+        return true
+    }
+
     if (blockType == ReaderBlockType.Paragraph && looksLikeStandaloneAcknowledgement(text, blockType)) {
         return true
     }
@@ -1004,6 +1234,11 @@ private fun shouldReplacePreviousDuplicateWebBlock(
 private fun looksLikeStandaloneMediaCredit(
     text: String,
     blockType: ReaderBlockType
+): Boolean = looksLikeStandaloneMediaCaptionOrCredit(text, blockType)
+
+private fun looksLikeStandaloneMediaCaptionOrCredit(
+    text: String,
+    blockType: ReaderBlockType
 ): Boolean {
     if (blockType != ReaderBlockType.Paragraph) {
         return false
@@ -1011,7 +1246,7 @@ private fun looksLikeStandaloneMediaCredit(
 
     val normalized = normalizeWebBlockTextForHeuristics(text)
     val lower = normalized.lowercase(Locale.US)
-    val shortEnough = normalized.length <= 160
+    val shortEnough = normalized.length <= 260
     if (!shortEnough) {
         return false
     }
@@ -1031,9 +1266,40 @@ private fun looksLikeStandaloneMediaCredit(
         "source:"
     )
 
-    return creditPrefixes.any { prefix ->
+    if (creditPrefixes.any { prefix ->
         lower == prefix || lower.startsWith("$prefix ") || lower.startsWith("$prefix:")
+    }) {
+        return true
     }
+
+    val explicitCaptionPrefixes = listOf(
+        "caption:",
+        "image:",
+        "credit:",
+        "credits:",
+        "source:"
+    )
+    if (explicitCaptionPrefixes.any { lower.startsWith(it) }) {
+        return true
+    }
+
+    val mediaCreditMarkers = listOf(
+        "getty images",
+        "ap photo",
+        "associated press photo",
+        "bloomberg via getty",
+        "image via",
+        "photo courtesy",
+        "courtesy of"
+    )
+    if (mediaCreditMarkers.any { lower.contains(it) }) {
+        return true
+    }
+
+    return lower.contains(" photo credit ") ||
+        lower.contains(" image credit ") ||
+        lower.endsWith(" / getty images") ||
+        lower.endsWith(" - getty images")
 }
 
 private fun looksLikeStandaloneAcknowledgement(
@@ -1097,6 +1363,184 @@ private fun looksLikeSocialShareLine(text: String): Boolean {
         lower.startsWith("follow on ")
 }
 
+private fun looksLikeWebSocialOrCommentJunkLine(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 220) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val exactLabels = setOf(
+        "comments", "comment", "replies", "reply", "restacks", "restack", "reposts", "repost",
+        "likes", "like", "share", "save", "select discussion type", "open in app",
+        "read in app", "open in the app", "jot something down", "discussion about this post"
+    )
+    if (lower in exactLabels) {
+        return true
+    }
+
+    val prefixLabels = listOf(
+        "view comments",
+        "view comment",
+        "comment by ",
+        "reply by ",
+        "post preview for ",
+        "start your substack",
+        "read distraction-free on",
+        "listen to this post",
+        "listen in the app",
+        "read in the app",
+        "share this",
+        "share article",
+        "copy link",
+        "leave a comment",
+        "add a comment",
+        "show more replies",
+        "see all comments",
+        "join the discussion",
+        "start the conversation"
+    )
+    if (prefixLabels.any { lower.startsWith(it) }) {
+        return true
+    }
+
+    if (lower.startsWith("view ") && lower.contains(" profile")) {
+        return true
+    }
+
+    if (WEB_REACTION_LABEL_REGEX.matches(lower)) {
+        return true
+    }
+
+    if (WEB_REACTION_COUNT_REGEX.containsMatchIn(lower)) {
+        return true
+    }
+
+    return WEB_SHORT_READ_TIME_REGEX.matches(lower)
+}
+
+private fun looksLikeSubstackProfileOrRecommendationChrome(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 520) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    if (lower == "ready for more?" || lower == "tabs" || lower == "top" || lower == "latest") {
+        return true
+    }
+
+    val avatarMentions = Regex("""(?:'|â€™|’)?s avatar\b|\bavatar\b""", RegexOption.IGNORE_CASE)
+        .findAll(normalized)
+        .count()
+    if (avatarMentions >= 2) {
+        return true
+    }
+
+    val recommendationTokens = listOf(
+        " ready for more",
+        " tabs ",
+        " top ",
+        " latest ",
+        " substack ",
+        " start your substack"
+    )
+    if (avatarMentions >= 1 && recommendationTokens.count { lower.contains(it) } >= 1) {
+        return true
+    }
+
+    val authorCardPattern = Regex(
+        """^by\s+[A-Z][\p{L}'â€™’.-]+(?:\s+[A-Z][\p{L}'â€™’.-]+){0,3}\b"""
+    )
+    val normalizedAuthorCard = normalized.replaceFirstChar { it.lowercase(Locale.US) }
+    return authorCardPattern.containsMatchIn(normalizedAuthorCard) &&
+        (
+            lower.contains("all the rest is commentary") ||
+                lower.contains("substack") ||
+                lower.contains("avatar") ||
+                lower.contains("p(a|b)")
+            )
+}
+
+private fun looksLikeTerminalWebTailMarker(
+    text: String,
+    blockType: ReaderBlockType
+): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 220) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    if (looksLikeWebFooterTailLine(normalized)) {
+        return true
+    }
+
+    val terminalPrefixes = listOf(
+        "discussion about this post",
+        "comment by ",
+        "reply by ",
+        "join the discussion",
+        "start the conversation"
+    )
+    if (terminalPrefixes.any { lower == it.trim() || lower.startsWith(it) }) {
+        return true
+    }
+
+    if (lower == "comments" || lower == "discussion") {
+        return true
+    }
+
+    if (blockType != ReaderBlockType.Heading) {
+        return false
+    }
+
+    val terminalHeadings = listOf(
+        "related articles",
+        "related reading",
+        "recommended reading",
+        "read more",
+        "more from",
+        "about the author",
+        "about the authors",
+        "latest posts",
+        "latest news"
+    )
+    return terminalHeadings.any { marker ->
+        lower == marker || lower.contains(marker)
+    }
+}
+
+private fun looksLikeWebFooterTailLine(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 260) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val footerPrefixes = listOf(
+        "contact us",
+        "site map",
+        "site index",
+        "site information",
+        "subscriptions",
+        "skip advertisement"
+    )
+    if (footerPrefixes.any { lower == it || lower.startsWith(it) }) {
+        return true
+    }
+
+    val footerTokens = listOf(
+        "contact us",
+        "site map",
+        "subscriptions",
+        "skip advertisement",
+        "privacy policy",
+        "terms of service"
+    )
+    return footerTokens.count { lower.contains(it) } >= 2
+}
+
 private fun looksLikeAdTechOrPromoLine(
     text: String,
     blockType: ReaderBlockType
@@ -1142,6 +1586,9 @@ private fun looksLikeActionOrUtilityLine(
     val normalized = normalizeWebBlockTextForHeuristics(text)
     if (normalized.length > 180) {
         return false
+    }
+    if (looksLikeWebSocialOrCommentJunkLine(normalized)) {
+        return true
     }
 
     val tokens = normalized
@@ -1984,7 +2431,8 @@ class ReaderDocumentLoader(
             val cleanedSubstackBlocks = cleanupExtractedWebDebugBlocksForHeuristics(
                 blocks = substackBlocks,
                 titleText = titleText,
-                metadataTexts = metadataTexts
+                metadataTexts = metadataTexts,
+                sourceLabel = sourceLabel
             )
             addStrategy("substack", substackBlocks)
             return WebExtractionDebugReport(
@@ -2000,12 +2448,14 @@ class ReaderDocumentLoader(
         }
 
         val cleanedParsed = parsed.clone()
+        removeEconomistTerminalBoxTail(cleanedParsed, sourceLabel)
         cleanedParsed.select(
             """
             script, style, nav, footer, header, form, noscript, aside, iframe, svg, canvas,
-            button, input, select, textarea, dialog, [aria-hidden=true], .sr-only, .visually-hidden,
+            button, input, select, textarea, dialog, figcaption, [aria-hidden=true], .sr-only, .visually-hidden,
             #discussion, .post-footer, .single-post-section, .footer-wrap, [data-testid*=comments],
-            [role=navigation], [role=complementary]
+            [data-testid*=caption], [aria-label*=caption], [class*=caption], [class*=photo-credit],
+            [class*=image-credit], [role=navigation], [role=complementary]
             """.trimIndent().replace("\n", " ")
         ).remove()
         cleanedParsed.select("*").toList().forEach { element ->
@@ -2018,9 +2468,10 @@ class ReaderDocumentLoader(
         val cleanedContainerCandidates = candidateContainers.mapIndexed { index, container ->
                 candidateSummaries += summarizeWebContentContainerForDebug(container)
             val cleanedBlocks = cleanupExtractedWebDebugBlocksForHeuristics(
-                blocks = extractWebDebugBlocksFromContainer(cleanWebContentContainer(container)),
+                blocks = extractWebDebugBlocksFromContainer(cleanWebContentContainer(container, sourceLabel)),
                 titleText = titleText,
-                metadataTexts = metadataTexts
+                metadataTexts = metadataTexts,
+                sourceLabel = sourceLabel
             )
             addStrategy("candidate_${index + 1}_${describeWebElementForDebug(container)}", cleanedBlocks)
             cleanedBlocks
@@ -2034,7 +2485,8 @@ class ReaderDocumentLoader(
             cleanupExtractedWebDebugBlocksForHeuristics(
                 blocks = extractTitleAnchoredWebDebugBlocks(cleanedParsed, titleText, sourceLabel),
                 titleText = titleText,
-                metadataTexts = metadataTexts
+                metadataTexts = metadataTexts,
+                sourceLabel = sourceLabel
             ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
                 addStrategy("title_anchored", it)
                 add("title_anchored" to it)
@@ -2042,7 +2494,8 @@ class ReaderDocumentLoader(
             cleanupExtractedWebDebugBlocksForHeuristics(
                 blocks = extractJsonLdArticleDebugBlocks(parsed),
                 titleText = titleText,
-                metadataTexts = metadataTexts
+                metadataTexts = metadataTexts,
+                sourceLabel = sourceLabel
             ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
                 addStrategy("json_ld", it)
                 add("json_ld" to it)
@@ -2050,7 +2503,8 @@ class ReaderDocumentLoader(
             cleanupExtractedWebDebugBlocksForHeuristics(
                 blocks = extractEmbeddedWebBodyDebugBlocks(html),
                 titleText = titleText,
-                metadataTexts = metadataTexts
+                metadataTexts = metadataTexts,
+                sourceLabel = sourceLabel
             ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
                 addStrategy("embedded_body", it)
                 add("embedded_body" to it)
@@ -2068,8 +2522,8 @@ class ReaderDocumentLoader(
             ?: cleanedContainerCandidates.firstOrNull()?.toMutableList()
             ?: mutableListOf()
 
-        val fallbackSource = candidateContainers.firstOrNull()?.let(::cleanWebContentContainer)
-            ?: cleanedParsed.body()?.let(::cleanWebContentContainer)
+        val fallbackSource = candidateContainers.firstOrNull()?.let { cleanWebContentContainer(it, sourceLabel) }
+            ?: cleanedParsed.body()?.let { cleanWebContentContainer(it, sourceLabel) }
 
         var sentenceFallbackUsed = false
         if (
@@ -2084,7 +2538,8 @@ class ReaderDocumentLoader(
                 buildSentenceFallbackWebBlocks(
                     source = fallbackSource,
                     titleText = titleText,
-                    metadataTexts = metadataTexts
+                    metadataTexts = metadataTexts,
+                    sourceLabel = sourceLabel
                 )
             ).toMutableList()
             chosenStrategy = "sentence_fallback"
@@ -2094,7 +2549,8 @@ class ReaderDocumentLoader(
         val finalBlocks = cleanupExtractedWebDebugBlocksForHeuristics(
             blocks = resolvedBlocks,
             titleText = titleText,
-            metadataTexts = metadataTexts
+            metadataTexts = metadataTexts,
+            sourceLabel = sourceLabel
         ).map(WebExtractionDebugBlock::toReaderBlock)
 
         return WebExtractionDebugReport(
@@ -2751,6 +3207,20 @@ class ReaderDocumentLoader(
 
         val sanitizedElement = sanitizeWebExtractionElement(element)
         val text = normalizeWebElementText(sanitizedElement)
+        if (
+            classifyArticleChromeBlock(
+                text = text,
+                blockType = ReaderBlockType.Paragraph,
+                bodyStarted = false,
+                source = ArticleChromeSource.DOM
+            ).shouldSkip ||
+            looksLikeWebSocialOrCommentJunkLine(text) ||
+            looksLikeSubstackProfileOrRecommendationChrome(text) ||
+            looksLikeStandaloneMediaCaptionOrCredit(text, ReaderBlockType.Paragraph)
+        ) {
+            return false
+        }
+
         val wordCount = text.split(Regex("""\s+""")).count { it.isNotBlank() }
         if (text.length < 45 || wordCount < 8) {
             return false
@@ -2758,7 +3228,7 @@ class ReaderDocumentLoader(
 
         val linkTextLength = normalizeWebBlockText(sanitizedElement.select("a").text()).length
         val linkDensity = if (text.isBlank()) 1.0 else linkTextLength.toDouble() / text.length.toDouble()
-        if (linkDensity > 0.72) {
+        if (linkDensity > 0.72 && !looksLikeLinkedArticleProse(text)) {
             return false
         }
 
@@ -2785,15 +3255,22 @@ class ReaderDocumentLoader(
             ?: body
     }
 
-    private fun cleanWebContentContainer(container: Element): Element {
+    private fun cleanWebContentContainer(
+        container: Element,
+        sourceLabel: String? = null
+    ): Element {
         val cleaned = container.clone()
+        removeEconomistTerminalBoxTail(cleaned, sourceLabel)
+        removeWebTerminalFooterTail(cleaned)
         cleaned.select(
             """
             .related, .recommended, .newsletter, .signup, .subscribe, .comments, .comment,
             .social, .share, .advertisement, .ad, .promo, .cookie, .breadcrumb, .sidebar,
-            .post-footer, .single-post-section, .footer-wrap, #discussion,
+            .post-footer, .single-post-section, .footer-wrap, #discussion, figcaption,
             [role=complementary], [role=navigation],
-            [data-testid*=share], [data-testid*=sidebar], [data-testid*=newsletter], [data-testid*=comments]
+            [data-testid*=share], [data-testid*=sidebar], [data-testid*=newsletter], [data-testid*=comments],
+            [data-testid*=caption], [aria-label*=caption], [class*=caption], [class*=photo-credit],
+            [class*=image-credit]
             """.trimIndent().replace("\n", " ")
         ).remove()
         cleaned.select("*").forEach { element ->
@@ -2809,13 +3286,36 @@ class ReaderDocumentLoader(
                 (
                     textLength == 0 ||
                         looksLikeNoisyWebContainer(element) ||
-                        (linkDensity > 0.72 && textLength < 700)
+                        (
+                            linkDensity > 0.72 &&
+                                textLength < 700 &&
+                                !looksLikeLinkedArticleProse(sanitizedElement.text())
+                            )
                     )
             ) {
                 element.remove()
             }
         }
         return cleaned
+    }
+
+    private fun looksLikeLinkedArticleProse(text: String): Boolean {
+        val normalized = normalizeWebBlockText(text)
+        if (!looksLikeArticleParagraphRemainder(normalized)) {
+            return false
+        }
+
+        return !looksLikeWebSocialOrCommentJunkLine(normalized) &&
+            classifyArticleChromeBlock(
+                text = normalized,
+                blockType = ReaderBlockType.Paragraph,
+                bodyStarted = false,
+                source = ArticleChromeSource.DOM
+            ).shouldKeep &&
+            !looksLikeStandaloneMediaCaptionOrCredit(normalized, ReaderBlockType.Paragraph) &&
+            !looksLikeActionOrUtilityLine(normalized, ReaderBlockType.Paragraph) &&
+            !looksLikeSiteInfoLine(normalized) &&
+            !looksLikeIndexOrNavLine(normalized)
     }
 
     private fun isStructuralWebCleanupElement(element: Element): Boolean {
@@ -3004,6 +3504,19 @@ class ReaderDocumentLoader(
             return false
         }
 
+        if (
+            classifyArticleChromeBlock(
+                text = text,
+                blockType = ReaderBlockType.Paragraph,
+                bodyStarted = false,
+                source = ArticleChromeSource.DOM
+            ).shouldSkip ||
+            looksLikeWebSocialOrCommentJunkLine(text) ||
+            looksLikeStandaloneMediaCaptionOrCredit(text, ReaderBlockType.Paragraph)
+        ) {
+            return false
+        }
+
         if (looksLikeActionOrUtilityLine(text, ReaderBlockType.Paragraph)) {
             return false
         }
@@ -3038,7 +3551,8 @@ class ReaderDocumentLoader(
     private fun buildSentenceFallbackWebBlocks(
         source: Element,
         titleText: String,
-        metadataTexts: List<String>
+        metadataTexts: List<String>,
+        sourceLabel: String?
     ): List<ReaderBlock> {
         val fallbackParagraphs = source.text()
             .split(Regex("(?<=[.!?])\\s+"))
@@ -3050,7 +3564,8 @@ class ReaderDocumentLoader(
         return cleanupExtractedWebBlocksForHeuristics(
             blocks = fallbackParagraphs,
             titleText = titleText,
-            metadataTexts = metadataTexts
+            metadataTexts = metadataTexts,
+            sourceLabel = sourceLabel
         )
     }
 
@@ -3072,7 +3587,8 @@ class ReaderDocumentLoader(
             "site info", "site information", "navigation", "nav", "toolbar", "menu", "actions",
             "button", "cta", "related", "recommended", "newsletter", "subscribe", "signin",
             "sign in", "signup", "sign up", "breadcrumb", "safeframe", "ad slot", "advert",
-            "advertisement", "sponsored"
+            "advertisement", "sponsored", "figcaption", "caption", "photo credit", "image credit",
+            "media credit"
         )
 
         return phrases.any { phrase -> webMarkerContainsPhrase(marker, phrase) }

@@ -499,6 +499,43 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun mergeAccessibilityBlocks_filtersSocialCommentAndCaptionChrome() {
+        val merged = mergeAccessibilityBlocks(
+            listOf(
+                block(
+                    text = "This is the first real article paragraph with enough detail to count as the main reading body.",
+                    top = 40,
+                    left = 16,
+                    bottom = 84,
+                    right = 430
+                ),
+                block(text = "Like (19)", top = 94, left = 18, bottom = 112, right = 96, isClickable = true),
+                block(text = "19 Likes", top = 118, left = 18, bottom = 136, right = 100, isClickable = true),
+                block(text = "4 Restacks", top = 142, left = 18, bottom = 160, right = 116, isClickable = true),
+                block(text = "View comments (4)", top = 166, left = 18, bottom = 184, right = 180, isClickable = true),
+                block(text = "Photo by Jane Doe / Getty Images", top = 190, left = 18, bottom = 208, right = 260),
+                block(text = "Post preview for Too Much Information", top = 214, left = 18, bottom = 232, right = 290),
+                block(
+                    text = "This is the second real article paragraph and it should remain after nearby social controls are removed.",
+                    top = 250,
+                    left = 16,
+                    bottom = 294,
+                    right = 430
+                )
+            )
+        )
+
+        val joined = merged.joinToString("\n")
+        assertTrue(joined.contains("first real article paragraph"))
+        assertTrue(joined.contains("second real article paragraph"))
+        assertFalse(joined.contains("Like"))
+        assertFalse(joined.contains("Restacks"))
+        assertFalse(joined.contains("View comments"))
+        assertFalse(joined.contains("Getty Images"))
+        assertFalse(joined.contains("Post preview"))
+    }
+
+    @Test
     fun mergeAccessibilityBlocks_filtersMisalignedInlineNoise() {
         val merged = mergeAccessibilityBlocks(
             listOf(
@@ -707,6 +744,113 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun trimBrowserFallbackBlocks_skipsEarlyNytChromeAndStopsBeforeFooterRepeats() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Trump Fires Board Members of Group That Oversees U.S. Science Funding - The New York Times SKIP TO SITE INDEX New York Times homepage Trump Administration",
+                "Trump Fires Board Members of Group That Oversees U.S. Science Funding",
+                "The dismissals from an independent board that oversees the National Science Foundation marked the president's latest assault on scientific research organizations.",
+                "Social Media Share buttons, Save button, and Comments Panel with current comment count",
+                "media",
+                "Site Index",
+                "Site Information Navigation",
+                "The Trump administration on Friday dismissed members of an independent board that oversees the National Science Foundation, which finances much of the public scientific research in the United States.",
+                "On Friday afternoon, National Science Board members received a terse email on behalf of President Donald J. Trump that said their position was terminated, effective immediately.",
+                "See more on: Donald Trump T Brand Studio NYTCo Credit...",
+                "Contact Us National Science Foundation Adam Sella © 2026 The New York Times Company Site Map Subscriptions Canada SKIP ADVERTISEMENT",
+                "Social Media Share buttons, Save button, and Comments Panel with current comment count",
+                "The Trump administration on Friday dismissed members of an independent board that oversees the National Science Foundation, which finances much of the public scientific research in the United States."
+            )
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertEquals(
+            listOf(
+                "Trump Fires Board Members of Group That Oversees U.S. Science Funding",
+                "The dismissals from an independent board that oversees the National Science Foundation marked the president's latest assault on scientific research organizations.",
+                "The Trump administration on Friday dismissed members of an independent board that oversees the National Science Foundation, which finances much of the public scientific research in the United States.",
+                "On Friday afternoon, National Science Board members received a terse email on behalf of President Donald J. Trump that said their position was terminated, effective immediately."
+            ),
+            trimmed
+        )
+        assertFalse(joined.contains("Social Media Share buttons"))
+        assertFalse(joined.contains("Site Index"))
+        assertFalse(joined.contains("See more on"))
+        assertFalse(joined.contains("Contact Us"))
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_skipsMidArticleWidgetsWithoutTruncatingBody() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "A Useful Article About Research Funding",
+                "The opening dek summarizes the dispute and gives the reader enough context before the story begins.",
+                "APR 27, 2026",
+                "The first article paragraph explains the central dispute with enough sentence-like detail to count as real body text.",
+                "Social Media Share buttons, Save button, and Comments Panel with current comment count",
+                "Listen Â· 3:12 min",
+                "View comments (8)",
+                "Post preview for Another Article",
+                "The second article paragraph should remain because these widgets appeared between article sections, not at the end.",
+                "The third article paragraph gives one more concrete detail so the continuation cannot be mistaken for a short caption.",
+                "Contact Us Site Map Subscriptions Canada SKIP ADVERTISEMENT",
+                "This footer-adjacent duplicate paragraph should not survive once the true footer has started."
+            )
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("first article paragraph"))
+        assertTrue(joined.contains("second article paragraph should remain"))
+        assertTrue(joined.contains("third article paragraph gives one more concrete detail"))
+        assertFalse(joined.contains("Social Media Share buttons"))
+        assertFalse(joined.contains("Listen"))
+        assertFalse(joined.contains("View comments"))
+        assertFalse(joined.contains("Post preview"))
+        assertFalse(joined.contains("footer-adjacent duplicate"))
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_skipsSubstackAuthorAndRecommendationChrome() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Your Attempt To Solve Debate Will Fail",
+                "As a blogger, I hear about lots of projects to solve debate or disagree better, and I usually turn them down.",
+                "Arguments rarely hinge on one person being simply wrong and stupid, because people usually weigh evidence differently.",
+                "By Scott Alexander P(A|B) = [P(A)*P(B|A)]/P(B), all the rest is commentary.",
+                "Nicholas Decker's avatar Misha Belkin's avatar Tabs The Dilbert Afterlife Still Alive Top Latest Substack Scott Alexander",
+                "Ready for more?",
+                "works that way, it does not really work that way. Suppose you are having an argument about COVID lockdowns.",
+                "arguing on the Internet? No. Look closer. People like taking drive-by potshots on the Internet."
+            ),
+            sourceLabel = "https://www.astralcodexten.com/p/your-attempt-to-solve-debate-will"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("As a blogger"))
+        assertTrue(joined.contains("Arguments rarely hinge"))
+        assertTrue(joined.contains("works that way"))
+        assertTrue(joined.contains("drive-by potshots"))
+        assertFalse(joined.contains("all the rest is commentary"))
+        assertFalse(joined.contains("avatar"))
+        assertFalse(joined.contains("Ready for more"))
+        assertFalse(joined.contains("Tabs"))
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_returnsEmptyWhenOnlyChromeSurvives() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Share",
+                "Ready for more?",
+                "Nicholas Decker's avatar Misha Belkin's avatar Tabs Top Latest Substack",
+                "Contact Us Site Map Subscriptions"
+            )
+        )
+
+        assertTrue(trimmed.isEmpty())
+    }
+
+    @Test
     fun joinAccessibilityBlockText_keepsDashWrappedContinuationTight() {
         assertEquals(
             "alpha\u2014beta",
@@ -714,6 +858,29 @@ class ReadAccessibilityServiceTest {
         )
     }
 
+    @Test
+    fun trimBrowserFallbackBlocks_economistStopsAtBlackBoxMarker() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Markets turn cautious as investors wait for another signal",
+                "The move left analysts debating whether the shift would persist beyond the next quarter.",
+                "APR 26, 2026",
+                "This is the first real Economist paragraph collected from browser accessibility text.",
+                "This is the second real Economist paragraph before the site-specific terminal marker.",
+                "\u25A0",
+                "This paragraph appears after the black rectangle and should not be included.",
+                "More from The Economist"
+            ),
+            sourceLabel = "https://www.economist.com/finance-and-economics/example-article"
+        )
+
+        val joined = trimmed.joinToString("\n").lowercase()
+
+        assertTrue(joined.contains("first real economist paragraph"))
+        assertTrue(joined.contains("second real economist paragraph"))
+        assertFalse(joined.contains("after the black rectangle"))
+        assertFalse(joined.contains("more from the economist"))
+    }
     @Test
     fun browserFallbackCapture_endToEnd_preserves_john_doyle_and_inline_linked_descriptor() {
         val merged = mergeAccessibilityBlocks(

@@ -217,6 +217,44 @@ class ReaderDocumentLoaderHeuristicsTest {
     }
 
     @Test
+    fun cleanupExtractedWebBlocks_skipsMidArticleWidgetsButStopsAtFooter() {
+        val blocks = listOf(
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "The first article paragraph explains the main claim with enough detail to count as body text."
+            ),
+            ReaderBlock(ReaderBlockType.Paragraph, "View comments (8)"),
+            ReaderBlock(ReaderBlockType.Paragraph, "Post preview for Another Article"),
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "The second article paragraph should remain because the preceding widget was inline chrome."
+            ),
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "The third article paragraph should also remain to prove cleanup did not stop too early."
+            ),
+            ReaderBlock(ReaderBlockType.Paragraph, "Contact Us Site Map Subscriptions Canada SKIP ADVERTISEMENT"),
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "This footer-adjacent duplicate paragraph should not survive after the footer starts."
+            )
+        )
+
+        val cleaned = cleanupExtractedWebBlocksForHeuristics(
+            blocks = blocks,
+            titleText = "Example title"
+        )
+        val joined = cleaned.joinToString("\n") { it.text.lowercase() }
+
+        assertTrue(joined.contains("first article paragraph"))
+        assertTrue(joined.contains("second article paragraph"))
+        assertTrue(joined.contains("third article paragraph"))
+        assertFalse(joined.contains("view comments"))
+        assertFalse(joined.contains("post preview"))
+        assertFalse(joined.contains("footer-adjacent duplicate"))
+    }
+
+    @Test
     fun cleanupExtractedWebBlocks_removesSafeframeAndAdTechLines() {
         val blocks = listOf(
             ReaderBlock(ReaderBlockType.Paragraph, "Safeframe Container"),

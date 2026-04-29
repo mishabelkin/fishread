@@ -54,6 +54,157 @@ class ReaderDocumentLoaderWebCleanupTest {
     }
 
     @Test
+    fun loadFromHtml_stripsLooseSocialCaptionAndStopsBeforeCommentThread() {
+        val html = """
+            <html>
+              <head><title>Example article</title></head>
+              <body>
+                <article class="story-body">
+                  <p>
+                    This is the first real paragraph of the article with enough substance to keep as readable body text.
+                  </p>
+                  <p class="caption">A person walking near a building. Photo by Jane Doe / Getty Images</p>
+                  <div>Like (19)</div>
+                  <div>19 Likes</div>
+                  <div>4 Restacks</div>
+                  <div>View comments (4)</div>
+                  <p>
+                    This is the second real paragraph of the article, and it should remain after the loose controls are stripped.
+                  </p>
+                  <div>Select discussion type</div>
+                  <h2>Discussion about this post</h2>
+                  <p>
+                    This reader must not include this comment paragraph even though it is long and sentence-like enough
+                    to otherwise pass the normal paragraph filters.
+                  </p>
+                  <div>Post preview for Too Much Information</div>
+                  <div>Start your Substack</div>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/article")
+        val joinedBody = document.blocks.joinToString("\n") { it.text.lowercase() }
+
+        assertTrue(joinedBody.contains("first real paragraph"))
+        assertTrue(joinedBody.contains("second real paragraph"))
+        assertFalse(joinedBody.contains("getty images"))
+        assertFalse(joinedBody.contains("like (19)"))
+        assertFalse(joinedBody.contains("19 likes"))
+        assertFalse(joinedBody.contains("4 restacks"))
+        assertFalse(joinedBody.contains("view comments"))
+        assertFalse(joinedBody.contains("select discussion type"))
+        assertFalse(joinedBody.contains("reader must not include this comment"))
+        assertFalse(joinedBody.contains("post preview"))
+        assertFalse(joinedBody.contains("start your substack"))
+    }
+
+    @Test
+    fun loadFromHtml_stripsMidArticleWidgetsWithoutStoppingArticle() {
+        val html = """
+            <html>
+              <head><title>Example article</title></head>
+              <body>
+                <article class="story-body">
+                  <p>
+                    This is the first real article paragraph with enough sentence-like detail to count as body text.
+                  </p>
+                  <div class="share-tools">Share this article Copy link Save</div>
+                  <div>View comments (8)</div>
+                  <div>Post preview for Another Article</div>
+                  <p>
+                    This is the second real article paragraph, and it must remain because the social widget was inline.
+                  </p>
+                  <p>
+                    This third real paragraph remains too, proving that cleanup skipped the widget rather than stopping.
+                  </p>
+                  <div>Contact Us Site Map Subscriptions Canada SKIP ADVERTISEMENT</div>
+                  <p>
+                    This footer-adjacent duplicate paragraph should not survive after the true footer starts.
+                  </p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/article")
+        val joinedBody = document.blocks.joinToString("\n") { it.text.lowercase() }
+
+        assertTrue(joinedBody.contains("first real article paragraph"))
+        assertTrue(joinedBody.contains("second real article paragraph"))
+        assertTrue(joinedBody.contains("third real paragraph remains"))
+        assertFalse(joinedBody.contains("share this article"))
+        assertFalse(joinedBody.contains("view comments"))
+        assertFalse(joinedBody.contains("post preview"))
+        assertFalse(joinedBody.contains("footer-adjacent duplicate"))
+    }
+
+    @Test
+    fun loadFromHtml_economistStopsAtBlackBoxMarker() {
+        val html = """
+            <html>
+              <head><title>Example Economist article</title></head>
+              <body>
+                <article class="article__body">
+                  <p>
+                    This is the first real Economist paragraph with enough substance to keep in the reader output.
+                  </p>
+                  <p>
+                    This is the second real Economist paragraph, still part of the story before the visual end marker.
+                  </p>
+                  <div>&#9632;</div>
+                  <p>
+                    This text appears after the black rectangle and should not be included in the Economist reader view.
+                  </p>
+                  <h2>More from The Economist</h2>
+                  <p>
+                    Another related-link paragraph after the terminal marker should be dropped as well.
+                  </p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(
+            html,
+            sourceLabel = "https://www.economist.com/finance-and-economics/example-article"
+        )
+        val joinedBody = document.blocks.joinToString("\n") { it.text.lowercase() }
+
+        assertTrue(joinedBody.contains("first real economist paragraph"))
+        assertTrue(joinedBody.contains("second real economist paragraph"))
+        assertFalse(joinedBody.contains("after the black rectangle"))
+        assertFalse(joinedBody.contains("more from the economist"))
+        assertFalse(joinedBody.contains("related-link paragraph"))
+    }
+
+    @Test
+    fun loadFromHtml_nonEconomistDoesNotStopAtBlackBoxMarker() {
+        val html = """
+            <html>
+              <head><title>Example article</title></head>
+              <body>
+                <article class="story-body">
+                  <p>This is the first real paragraph before a decorative square marker.</p>
+                  <div>&#9632;</div>
+                  <p>This is the second real paragraph after the square, and non-Economist pages should keep it.</p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/article")
+        val joinedBody = document.blocks.joinToString("\n") { it.text.lowercase() }
+
+        assertTrue(joinedBody.contains("first real paragraph"))
+        assertTrue(joinedBody.contains("second real paragraph after the square"))
+    }
+    @Test
     fun loadFromHtml_preservesInlineLinkedTextInsideParagraphs() {
         val html = """
             <html>
@@ -181,6 +332,43 @@ class ReaderDocumentLoaderWebCleanupTest {
     }
 
     @Test
+    fun loadFromHtml_preservesNytStyleLinkHeavyBodyParagraphs() {
+        val html = """
+            <html>
+              <head><title>Example article</title></head>
+              <body>
+                <main class="story-body">
+                  <div data-testid="paragraph">
+                    <a href="/2026/04/25/science/research-awards.html">
+                      Last year, the foundation terminated hundreds of active research awards in layoffs or forced retirements
+                    </a>,
+                    officials said after the announcement.
+                  </div>
+                  <div data-testid="paragraph">
+                    National Science Board members worry that their firing, along with the threat of funding cuts, could
+                    have wide-ranging national consequences for universities and laboratories.
+                  </div>
+                  <div class="related-links">
+                    <a href="/section/politics">Trump Administration</a>
+                    <a href="/section/us">U.S.</a>
+                    <a href="/section/science">Science</a>
+                  </div>
+                </main>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://www.nytimes.com/2026/04/25/example.html")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("terminated hundreds of active research awards in layoffs or forced retirements"))
+        assertTrue(joinedBody.contains("officials said after the announcement"))
+        assertTrue(joinedBody.contains("National Science Board members worry"))
+        assertFalse(joinedBody.contains("Trump Administration U.S. Science"))
+    }
+
+    @Test
     fun loadFromHtml_extractsParagraphLikeDivBlocks() {
         val html = """
             <html>
@@ -280,6 +468,46 @@ class ReaderDocumentLoaderWebCleanupTest {
         assertTrue(joinedBody.contains("first Substack paragraph rendered as a div"))
         assertTrue(joinedBody.contains("second Substack paragraph in the same div-based structure"))
         assertTrue(joinedBody.contains("third substantive paragraph"))
+    }
+
+    @Test
+    fun loadFromHtml_stripsSubstackAuthorAndRecommendationWidgetsBetweenParagraphs() {
+        val html = """
+            <html>
+              <head><title>Example Substack post</title></head>
+              <body>
+                <article>
+                  <div data-testid="post-content">
+                    <div class="body markup">
+                      <div>
+                        This is the first real article paragraph about argument mapping, and it should remain readable
+                        before a subscription widget is encountered.
+                      </div>
+                      <div class="subscription-widget">
+                        By Scott Alexander P(A|B) = [P(A)*P(B|A)]/P(B), all the rest is commentary.
+                        Nicholas Decker's avatar Misha Belkin's avatar Tabs Top Latest Substack Scott Alexander
+                        Ready for more?
+                      </div>
+                      <div>
+                        This is the second real article paragraph after the widget, and it should not be discarded merely
+                        because the Substack recommendation card appeared between article sections.
+                      </div>
+                    </div>
+                  </div>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://www.astralcodexten.com/p/test-post")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("first real article paragraph about argument mapping"))
+        assertTrue(joinedBody.contains("second real article paragraph after the widget"))
+        assertFalse(joinedBody.contains("all the rest is commentary"))
+        assertFalse(joinedBody.contains("avatar"))
+        assertFalse(joinedBody.contains("Ready for more"))
     }
 
     @Test

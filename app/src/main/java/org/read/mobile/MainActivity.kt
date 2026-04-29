@@ -33,9 +33,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -330,7 +330,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     var autoFollowPausedByDrag by remember(uiState.document?.sourceLabel) { mutableStateOf(false) }
     var lastAutoFollowHandledAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf(-1) }
     var activeReadingLineMetrics by remember(uiState.document?.sourceLabel) { mutableStateOf<ActiveReadingLineMetrics?>(null) }
-    var lastAutoFollowHandledLineKey by remember(uiState.document?.sourceLabel) { mutableStateOf<Pair<Int, Int>?>(null) }
     var pendingScrubAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf<Int?>(null) }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
@@ -468,7 +467,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             autoFollowActive = true
             autoFollowPausedByDrag = false
             lastAutoFollowHandledAbsoluteIndex = -1
-            lastAutoFollowHandledLineKey = null
             activeReadingLineMetrics = null
         }
     }
@@ -489,7 +487,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             autoFollowActive = true
             autoFollowPausedByDrag = false
             lastAutoFollowHandledAbsoluteIndex = -1
-            lastAutoFollowHandledLineKey = null
         }
     }
 
@@ -506,7 +503,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             autoFollowActive = false
             autoFollowPausedByDrag = true
             lastAutoFollowHandledAbsoluteIndex = -1
-            lastAutoFollowHandledLineKey = null
         }
     }
 
@@ -591,7 +587,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             autoFollowPausedByDrag = false
             listState.scrollToItem(absoluteIndex, 0)
             lastAutoFollowHandledAbsoluteIndex = absoluteIndex
-            lastAutoFollowHandledLineKey = null
         } finally {
             pendingCurrentJump = false
         }
@@ -617,11 +612,11 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         if (absoluteIndex == lastAutoFollowHandledAbsoluteIndex) {
             return@LaunchedEffect
         }
-        lastAutoFollowHandledAbsoluteIndex = absoluteIndex
         val visibleItems = listState.layoutInfo.visibleItemsInfo
         val visibleStart = visibleItems.firstOrNull()?.index ?: return@LaunchedEffect
         val visibleEnd = visibleItems.lastOrNull()?.index ?: return@LaunchedEffect
         if (absoluteIndex in visibleStart..visibleEnd) {
+            lastAutoFollowHandledAbsoluteIndex = absoluteIndex
             return@LaunchedEffect
         }
         val visibleItemCount = (visibleEnd - visibleStart + 1).coerceAtLeast(1)
@@ -632,6 +627,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             absoluteIndex
         }
 
+        lastAutoFollowHandledAbsoluteIndex = absoluteIndex
         listState.animateScrollToItem(targetIndex, 0)
     }
 
@@ -651,31 +647,36 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             return@LaunchedEffect
         }
 
-        val lineMetrics = activeReadingLineMetrics ?: return@LaunchedEffect
-        val lineKey = lineMetrics.absoluteIndex to lineMetrics.lineIndex
-        if (lineKey == lastAutoFollowHandledLineKey) {
-            return@LaunchedEffect
+        val bottomReservePx = with(density) { 96.dp.toPx() }
+        snapshotFlow {
+            val lineMetrics = activeReadingLineMetrics ?: return@snapshotFlow null
+            val layoutInfo = listState.layoutInfo
+            val currentItemInfo = layoutInfo.visibleItemsInfo
+                .firstOrNull { it.index == lineMetrics.absoluteIndex }
+                ?: return@snapshotFlow null
+
+            ActiveReadingLineViewportSnapshot(
+                absoluteIndex = lineMetrics.absoluteIndex,
+                lineIndex = lineMetrics.lineIndex,
+                viewportStartPx = layoutInfo.viewportStartOffset.toFloat(),
+                viewportEndPx = layoutInfo.viewportEndOffset.toFloat(),
+                currentLineTopPx = currentItemInfo.offset.toFloat() + lineMetrics.lineTopPx,
+                currentLineBottomPx = currentItemInfo.offset.toFloat() + lineMetrics.lineBottomPx
+            )
         }
-        lastAutoFollowHandledLineKey = lineKey
+            .distinctUntilChanged()
+            .collectLatest { snapshot ->
+                val visibleLine = snapshot ?: return@collectLatest
+                val scrollDelta = calculateCurrentLineFollowScrollDelta(
+                    viewportStartPx = visibleLine.viewportStartPx,
+                    viewportEndPx = visibleLine.viewportEndPx,
+                    currentLineTopPx = visibleLine.currentLineTopPx,
+                    currentLineBottomPx = visibleLine.currentLineBottomPx,
+                    bottomReservePx = bottomReservePx
+                ) ?: return@collectLatest
 
-        val currentItemInfo = listState.layoutInfo.visibleItemsInfo
-            .firstOrNull { it.index == lineMetrics.absoluteIndex }
-            ?: return@LaunchedEffect
-
-        val viewportStart = listState.layoutInfo.viewportStartOffset.toFloat()
-        val viewportEnd = listState.layoutInfo.viewportEndOffset.toFloat()
-        val viewportHeight = (viewportEnd - viewportStart).coerceAtLeast(1f)
-        val desiredTop = viewportStart + viewportHeight * 0.34f
-        val currentLineTop = currentItemInfo.offset.toFloat() + lineMetrics.lineTopPx
-        val currentLineBottom = currentItemInfo.offset.toFloat() + lineMetrics.lineBottomPx
-        val bottomComfort = viewportEnd - viewportHeight * 0.18f
-        val topComfort = viewportStart + viewportHeight * 0.20f
-        val needsFollow = currentLineBottom > bottomComfort || currentLineTop < topComfort
-        if (!needsFollow) {
-            return@LaunchedEffect
-        }
-
-        listState.animateScrollBy(currentLineTop - desiredTop)
+                listState.scrollBy(scrollDelta)
+            }
     }
     val highlightedDirection = when {
         !showDocument -> null
@@ -4553,6 +4554,15 @@ private data class ActiveReadingLineMetrics(
     val lineBottomPx: Float
 )
 
+private data class ActiveReadingLineViewportSnapshot(
+    val absoluteIndex: Int,
+    val lineIndex: Int,
+    val viewportStartPx: Float,
+    val viewportEndPx: Float,
+    val currentLineTopPx: Float,
+    val currentLineBottomPx: Float
+)
+
 private data class BookmarkIndicatorGroup(
     val offsetPx: Int,
     val bookmarks: List<BookmarkEntry>
@@ -4570,6 +4580,38 @@ internal fun shouldPauseAutoFollowForDrag(
     visualPlaybackIsSpeaking: Boolean
 ): Boolean {
     return showDocument && manualReaderDragActive && visualPlaybackIsSpeaking
+}
+
+private const val CURRENT_LINE_TARGET_FRACTION = 0.34f
+private const val CURRENT_LINE_TOP_COMFORT_FRACTION = 0.18f
+private const val CURRENT_LINE_BOTTOM_COMFORT_FRACTION = 0.58f
+private const val CURRENT_LINE_MAX_BOTTOM_RESERVE_FRACTION = 0.32f
+private const val CURRENT_LINE_MIN_SCROLL_DELTA_PX = 2f
+
+internal fun calculateCurrentLineFollowScrollDelta(
+    viewportStartPx: Float,
+    viewportEndPx: Float,
+    currentLineTopPx: Float,
+    currentLineBottomPx: Float,
+    bottomReservePx: Float = 0f
+): Float? {
+    val viewportHeight = (viewportEndPx - viewportStartPx).coerceAtLeast(1f)
+    val bottomReserve = bottomReservePx
+        .coerceAtLeast(0f)
+        .coerceAtMost(viewportHeight * CURRENT_LINE_MAX_BOTTOM_RESERVE_FRACTION)
+    val effectiveViewportEnd = (viewportEndPx - bottomReserve)
+        .coerceAtLeast(viewportStartPx + 1f)
+    val effectiveViewportHeight = effectiveViewportEnd - viewportStartPx
+    val topComfort = viewportStartPx + effectiveViewportHeight * CURRENT_LINE_TOP_COMFORT_FRACTION
+    val bottomComfort = viewportStartPx + effectiveViewportHeight * CURRENT_LINE_BOTTOM_COMFORT_FRACTION
+    val needsFollow = currentLineTopPx < topComfort || currentLineBottomPx > bottomComfort
+    if (!needsFollow) {
+        return null
+    }
+
+    val desiredTop = viewportStartPx + effectiveViewportHeight * CURRENT_LINE_TARGET_FRACTION
+    val delta = currentLineTopPx - desiredTop
+    return delta.takeIf { kotlin.math.abs(it) >= CURRENT_LINE_MIN_SCROLL_DELTA_PX }
 }
 
 private class MutableHolder<T>(var value: T)
@@ -5351,8 +5393,10 @@ private fun looksLikePersonalName(text: String): Boolean {
     }
 }
 
-private fun documentListPrefixCount(document: ReaderDocument): Int {
-    return if (document.metadataBlocks.isNotEmpty()) 1 else 0
+@Suppress("UNUSED_PARAMETER")
+internal fun documentListPrefixCount(document: ReaderDocument): Int {
+    // PaperDetailsCard is always emitted before document text blocks.
+    return 1
 }
 
 private fun documentFootnotesIndex(document: ReaderDocument): Int {
