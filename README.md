@@ -1,51 +1,63 @@
-# Android Local PDF Reader
+# Read!
 
-Android app that runs entirely on the phone:
+`Read!` is an Android reading app that runs entirely on the phone. It opens PDFs and web
+articles, converts them into a clean reader view, and can read the text aloud with
+synchronized sentence highlighting and background playback.
 
-- paste a PDF URL and download it into app storage
-- pick a local PDF file
-- receive a shared URL from another Android app
-- extract text on-device with PdfBox-Android
-- show a clean reading view with headings and paragraphs
-- optionally read the extracted text aloud with Android TTS
+See [APP_SUMMARY.md](APP_SUMMARY.md) for a full feature and screen walkthrough, and
+[TODO.md](TODO.md) for the current roadmap.
 
-## Important note
+## Features
 
-This environment does not have Java or Gradle installed, so I could not generate a real Gradle wrapper or run an Android build here. The project files are in place, but final sync/build needs to happen in Android Studio.
+- **Open documents**: paste a PDF or article URL, pick a local PDF, or share/open links
+  from other apps; the last opened document is restored on launch
+- **Clean reading view**: on-device text extraction with headings and paragraphs,
+  header/footer and footnote separation for PDFs, chrome/noise stripping for web pages
+- **Read aloud**: tap a sentence to start, active sentence highlighting with auto-follow,
+  speed controls, and lock-screen/Bluetooth controls via a foreground playback service
+- **Reading state**: history, bookmarks, a `To read` list, per-document reading progress,
+  and cached extracted documents — all stored locally
+- **Browser capture fallback**: an optional accessibility service can capture article text
+  directly from a browser when normal extraction fails
+- **On-device cleanup (experimental)**: optional local LLM cleanup of extracted text via
+  MediaPipe / LiteRT
 
-## Open in Android Studio
+## Build and run
 
-1. Open Android Studio.
-2. Choose `Open`.
-3. Select the `android_local_pdf_reader` folder.
-4. Let Android Studio sync the Gradle project.
-5. If Android Studio asks to create or repair Gradle wrapper/build files, allow it.
-6. If it asks for a Gradle version, use `8.11.1`.
-7. Build and run on your Android phone or emulator.
+1. Open the project folder in Android Studio and let Gradle sync.
+2. Build and run the `app` module on a device or emulator (min SDK 26, target SDK 36).
 
-## What is implemented
+Or from the command line:
 
-- direct PDF URL import inside the app
-- local PDF file picker
-- Android Share target for shared text links
-- Android `VIEW` intent handling for PDF files and links
-- on-device text extraction with PdfBox-Android
-- paragraph and heading formatting for a reading view
-- Android TextToSpeech read-aloud button
+```
+gradlew.bat assembleDebug        # build
+gradlew.bat testDebugUnitTest    # run unit tests
+```
 
-## What I could not verify here
+## Toolchain
 
-- Gradle sync
-- APK build
-- device runtime behavior
+- Gradle wrapper `8.13`
+- Android Gradle Plugin `8.13.2`
+- Kotlin `2.3.10`
+- Jetpack Compose (BOM `2026.02.01`), Material 3
+- Java 17
 
-Those steps require Java/Gradle or Android Studio, which are not installed in this workspace.
+## Key dependencies
 
-## Dependency baseline
+- `com.tom-roush:pdfbox-android` and `com.artifex.mupdf:fitz` — dual-engine PDF text extraction
+- `org.jsoup:jsoup` — web article extraction
+- `androidx.media3` (ExoPlayer + session) — media session / lock-screen playback controls
+- `com.google.mediapipe:tasks-genai`, `com.google.ai.edge.litertlm` — optional on-device
+  LLM text cleanup
+- JUnit 4 + Robolectric for unit tests
 
-- Android Gradle Plugin `8.9.2`
-- Kotlin `2.0.21`
-- Compose BOM `2026.02.01`
-- `androidx.activity:activity-compose:1.12.4`
-- `androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0`
-- `com.tom-roush:pdfbox-android:2.0.27.0`
+## Project layout
+
+- `app/src/main/java/org/read/mobile/MainActivity.kt` — Compose UI, screens, reader interactions
+- `app/src/main/java/org/read/mobile/PdfReaderViewModel.kt` — document opening, caching, persistence
+- `app/src/main/java/org/read/mobile/ReaderDocumentLoader.kt` — PDF/web extraction pipeline
+- `app/src/main/java/org/read/mobile/ReaderPlayback*.kt` — speech segmentation and the
+  foreground playback service
+- `app/src/main/java/org/read/mobile/ReadAccessibilityService.kt` — browser text capture
+- `app/src/test/java/org/read/mobile/` — unit tests for extraction heuristics, playback,
+  and storage
