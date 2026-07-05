@@ -1800,9 +1800,43 @@ internal fun mergeAccessibilityBlocks(blocks: List<AccessibilityTextBlock>): Lis
         }
     }
 
-    return filterInlineAccessibilityNoise(trimPeripheralAccessibilityBlocks(merged))
-        .map { it.text.replace(Regex("\\s+"), " ").trim() }
-        .filter { it.isNotBlank() }
+    return repairSplitSentenceAccessibilityBlocks(
+        filterInlineAccessibilityNoise(trimPeripheralAccessibilityBlocks(merged))
+            .map { it.text.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotBlank() }
+    )
+}
+
+// Inline links split a paragraph into [before]["Hippocrates himself wrote"][after]
+// when the geometric merge misses them (link nodes carry inflated touch bounds).
+// Re-join textually: a block whose predecessor ends mid-sentence is absorbed when
+// it starts lowercase, or when it is a short span itself bridging to a lowercase
+// continuation — the lookahead keeps kickers and labels off the end of headlines.
+internal fun repairSplitSentenceAccessibilityBlocks(blocks: List<String>): List<String> {
+    if (blocks.size < 2) {
+        return blocks
+    }
+
+    val repaired = mutableListOf<String>()
+    blocks.forEachIndexed { index, block ->
+        val previous = repaired.lastOrNull()
+        val previousLast = previous?.trimEnd()?.lastOrNull()
+        val previousEndsMidSentence = previousLast != null &&
+            (previousLast.isLowerCase() || previousLast == ',')
+        val startsLowercase = block.firstOrNull()?.isLowerCase() == true
+        val nextStartsLowercase = blocks.getOrNull(index + 1)?.firstOrNull()?.isLowerCase() == true
+        val looksLikeBridgingSpan = nextStartsLowercase &&
+            block.length in 3..72 &&
+            block.split(' ').count { it.isNotBlank() } <= 6 &&
+            block.lastOrNull()?.let { it != '.' && it != '!' && it != '?' } == true
+
+        if (previous != null && previousEndsMidSentence && (startsLowercase || looksLikeBridgingSpan)) {
+            repaired[repaired.lastIndex] = joinAccessibilityBlockText(previous, block)
+        } else {
+            repaired += block
+        }
+    }
+    return repaired
 }
 
 private fun compareAccessibilityBlocksForReadingOrder(
@@ -2116,14 +2150,16 @@ private fun shouldKeepAccessibilityBlock(
         return false
     }
 
+    // A linked span from inside a sentence sits at an arbitrary horizontal
+    // position, so no left-edge requirement: being sandwiched between two
+    // substantial paragraphs is the signal that it is body text, not a nav row.
     if (
         current.isClickable &&
         looksLikeInlineLinkedAccessibilityText(normalized) &&
         previous != null &&
         next != null &&
         isSubstantialAccessibilityBlock(previous) &&
-        isSubstantialAccessibilityBlock(next) &&
-        leftDelta <= 72
+        isSubstantialAccessibilityBlock(next)
     ) {
         return true
     }

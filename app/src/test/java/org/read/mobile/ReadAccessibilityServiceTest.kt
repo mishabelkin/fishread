@@ -1132,6 +1132,39 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun repairSplitSentenceBlocks_rejoinsInlineLinkFragments() {
+        val repaired = repairSplitSentenceAccessibilityBlocks(
+            listOf(
+                "Medicine has wrestled with this tension for as long as it has existed, and as",
+                "Hippocrates himself wrote",
+                "more than two thousand years ago, the art is long and life is short.",
+                "The next paragraph stands alone and should not be merged with anything else."
+            )
+        )
+
+        assertEquals(2, repaired.size)
+        assertEquals(
+            "Medicine has wrestled with this tension for as long as it has existed, and as " +
+                "Hippocrates himself wrote " +
+                "more than two thousand years ago, the art is long and life is short.",
+            repaired[0]
+        )
+    }
+
+    @Test
+    fun repairSplitSentenceBlocks_doesNotGlueKickersOntoHeadlines() {
+        val repaired = repairSplitSentenceAccessibilityBlocks(
+            listOf(
+                "Federal Agencies Are Abandoning Discrimination Cases",
+                "Politics",
+                "The first paragraph begins with a capital letter and stays separate from the headline."
+            )
+        )
+
+        assertEquals(3, repaired.size)
+    }
+
+    @Test
     fun looksLikeNoisyAccessibilityBlock_dropsImageAltTextBlocks() {
         val altText = block(
             "A wide view of the courtroom with several officials seated at the defense table before the hearing began.",
