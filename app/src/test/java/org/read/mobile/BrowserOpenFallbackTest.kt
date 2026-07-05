@@ -9,6 +9,68 @@ import org.junit.Test
 class BrowserOpenFallbackTest {
 
     @Test
+    fun isLikelyTruncatedWebDocument_flagsFirstScreenStubsOnly() {
+        val stub = ReaderDocument(
+            title = "At Trump's Direction, Federal Agencies Are Abandoning Discrimination Cases",
+            sourceLabel = "https://nytimes.com/2026/07/05/us/politics/example.html",
+            kind = DocumentKind.WEB,
+            pageCount = 1,
+            paragraphCount = 3,
+            headingCount = 1,
+            metadataBlocks = emptyList(),
+            footnoteBlocks = emptyList(),
+            blocks = listOf(
+                ReaderBlock(ReaderBlockType.Heading, "Kristian Thacker for The New York Times"),
+                ReaderBlock(ReaderBlockType.Paragraph, "President Trump has tried to scale back anti-discrimination regulations that date back decades."),
+                ReaderBlock(ReaderBlockType.Paragraph, "Erica L. Green is a White House correspondent and Niko Gallogly writes about business."),
+                ReaderBlock(ReaderBlockType.Paragraph, "When Kenni Miller started as a shift manager in his local convenience store, he felt something rare.")
+            )
+        )
+        val fullArticle = stub.copy(
+            blocks = (1..10).map { index ->
+                ReaderBlock(
+                    ReaderBlockType.Paragraph,
+                    "Paragraph $index of the full article carries the reporting forward with interviews, documents and additional context from officials."
+                )
+            }
+        )
+        val shortPdf = stub.copy(kind = DocumentKind.PDF)
+
+        assertTrue(isLikelyTruncatedWebDocument(stub))
+        assertFalse(isLikelyTruncatedWebDocument(fullArticle))
+        assertFalse(isLikelyTruncatedWebDocument(shortPdf))
+    }
+
+    @Test
+    fun looksLikePaywallInterstitialWebDocument_flagsLoginWallExtraction() {
+        val loginWall = ReaderDocument(
+            title = "At Trump's Direction, Federal Agencies Are Abandoning Discrimination Cases",
+            sourceLabel = "https://www.nytimes.com/2026/07/05/us/politics/example.html",
+            kind = DocumentKind.WEB,
+            pageCount = 1,
+            paragraphCount = 2,
+            headingCount = 0,
+            metadataBlocks = emptyList(),
+            footnoteBlocks = emptyList(),
+            blocks = listOf(
+                ReaderBlock(ReaderBlockType.Paragraph, "To leave without signing in, use your browser's Back button."),
+                ReaderBlock(ReaderBlockType.Paragraph, "Enjoy unlimited access to all of The Times.")
+            )
+        )
+        val realArticle = loginWall.copy(
+            blocks = (1..10).map { index ->
+                ReaderBlock(
+                    ReaderBlockType.Paragraph,
+                    "Paragraph $index of the real article discusses the policy change and the response from agencies in detail."
+                )
+            }
+        )
+
+        assertTrue(looksLikePaywallInterstitialWebDocument(loginWall))
+        assertFalse(looksLikePaywallInterstitialWebDocument(realArticle))
+    }
+
+    @Test
     fun normalizeBrowserOpenFallbackCapture_returnsNullForShortText() {
         val fallback = normalizeBrowserOpenFallbackCapture(
             text = "Too short",

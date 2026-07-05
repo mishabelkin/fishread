@@ -35,8 +35,97 @@ private val ARTICLE_CHROME_REACTION_COUNT_REGEX =
     Regex("""^\d+\s+(?:like|likes|comment|comments|reply|replies|restack|restacks|repost|reposts)\b""")
 private val ARTICLE_CHROME_SHORT_READ_TIME_REGEX =
     Regex("""^(?:\d+\s*)?(?:min read|minute read|read time)$""")
+
+// Audio-player duration chips like "Listen · 3:12 min" (also mojibake separators).
+// Deliberately requires a digit so prose starting with "Listen" is kept.
+private val ARTICLE_CHROME_LISTEN_DURATION_REGEX =
+    Regex("""^listen[^0-9a-z]*\d[\d:.]*\s*(?:min|mins|minutes|sec|secs|seconds)?[^0-9a-z]*$""")
 private val ARTICLE_CHROME_AVATAR_REGEX =
     Regex("""\bavatar\b""", RegexOption.IGNORE_CASE)
+
+// Index names only — never plain city names, which appear constantly in prose.
+private val ARTICLE_CHROME_MARKET_TICKER_REGEX =
+    Regex("""\b(?:asia dow|nikkei|hang seng|bse sensex|kospi)\b""", RegexOption.IGNORE_CASE)
+
+// News photo captions conventionally end with an all-caps PHOTOGRAPHER/AGENCY credit.
+// Matching that structure avoids dropping prose that merely mentions an agency name.
+private val ARTICLE_CHROME_CAPTION_CREDIT_REGEX = Regex(
+    """[A-Z][A-Z.'’ -]{2,48}/(?:REUTERS|AP|AFP|EPA|GETTY(?: IMAGES)?|BLOOMBERG(?: NEWS)?|ASSOCIATED PRESS|SHUTTERSTOCK|ZUMA PRESS(?: WIRE)?|THE WALL STREET JOURNAL|WSJ)\.?\s*$"""
+)
+
+// NYT-style credits are title case ("Doug Mills/The New York Times"). Still
+// structural: a slash plus a known agency at the very end, with no closing
+// sentence punctuation, so prose mentioning a joint ProPublica/NYT investigation
+// (which ends with a period) survives.
+private val ARTICLE_CHROME_TITLECASE_CREDIT_REGEX = Regex(
+    """[A-Z][\p{L}'’.\- ]{2,60}/(?:The New York Times|The Wall Street Journal|Getty Images|Associated Press|Reuters|Bloomberg(?: News)?|Agence France-Presse|AFP|EPA|Shutterstock)$"""
+)
+
+// Freelancer credit form: "Kristian Thacker for The New York Times". Whole-block
+// match with 1-4 capitalized name words, so prose like "He spent a decade
+// reporting for The New York Times" can never match.
+private val ARTICLE_CHROME_FOR_PUBLISHER_CREDIT_REGEX = Regex(
+    """(?:[A-Z][\p{L}'’.\-]+ ){1,4}for (?:The New York Times|The Washington Post|The Wall Street Journal|Getty Images|Reuters)"""
+)
+
+// Credit-only blocks: 1-4 capitalized name tokens + slash + agency, nothing else.
+// A merged caption+credit sentence has lowercase words and cannot match, which is
+// what protects the block before it (usually the headline) from caption-dropping.
+private val ARTICLE_CHROME_STANDALONE_TITLECASE_CREDIT_REGEX = Regex(
+    """(?:[A-Z][\p{L}'’.\-]+ ){0,3}[A-Z][\p{L}'’.\-]+/(?:The New York Times|The Wall Street Journal|Getty Images|Associated Press|Reuters|Bloomberg(?: News)?|Agence France-Presse|AFP|EPA|Shutterstock)"""
+)
+private val ARTICLE_CHROME_STANDALONE_CAPS_CREDIT_REGEX = Regex(
+    """(?:[A-Z][A-Z.'’\-]+ ){0,3}[A-Z][A-Z.'’\-]+/(?:REUTERS|AP|AFP|EPA|GETTY(?: IMAGES)?|BLOOMBERG(?: NEWS)?|ASSOCIATED PRESS|SHUTTERSTOCK|ZUMA PRESS(?: WIRE)?|THE WALL STREET JOURNAL|WSJ)\.?"""
+)
+
+private val ARTICLE_CHROME_MAILTO_REGEX =
+    Regex("""\bmailto:[^\s]+""", RegexOption.IGNORE_CASE)
+
+private val ARTICLE_CHROME_TOKEN_SPLIT_REGEX = Regex("""\s+""")
+
+// Inline widget fragments that WSJ pages splice into the middle of paragraph text.
+// Only applied to WSJ sources; every pattern is interface text, not prose.
+private val WSJ_INLINE_FRAGMENT_PATTERNS = listOf(
+    Regex("""\bUtility Bar\b"""),
+    Regex("""\bMarket Data Powered by Celtra\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bPowered by Celtra\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bQuick Summary\s+View more\b"""),
+    Regex("""\bAdvertisement\s*[-–—]?\s*Scroll to Continue\b""", RegexOption.IGNORE_CASE),
+    Regex("""\bThis summary was generated with AI and reviewed by an editor\.?""", RegexOption.IGNORE_CASE),
+    Regex("""\babout how we use artificial intelligence in our journalism\.?""", RegexOption.IGNORE_CASE),
+    Regex("""\bAuthor page for\s+[A-Z][\p{L}'\.-]+(?:\s+[A-Z][\p{L}'\.-]+){1,3}(?:\s+[A-Z][\p{L}'\.-]+(?:\s+[A-Z][\p{L}'\.-]+){1,3})?""")
+)
+
+// Interface text NYT pages splice into or between paragraphs in the rendered
+// capture. "SKIP ADVERTISEMENT" is matched case-sensitively — it only appears
+// as the all-caps ad control, never as prose.
+private val NYT_INLINE_FRAGMENT_PATTERNS = listOf(
+    Regex("""\bSKIP ADVERTISEMENT\b"""),
+    Regex("""\bShare full article\b"""),
+    Regex("""\bYou have a preview view of this article[^.]*\.?""", RegexOption.IGNORE_CASE)
+)
+
+// Terminal reasons that WSJ/NYT-style pages also produce MID-article
+// (newsletter/series cards, floating "Comments" chips, coverage hubs, stray
+// footer menus). Consumers rescue these with a body-ahead lookahead; only a
+// genuine article end — nothing but recirculation/footer after — still stops.
+internal val ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS = setOf(
+    "wsj-newsletter-tail",
+    "footer-token-cluster",
+    "comments-label",
+    "nyt-coverage-hub-tail",
+    "nyt-recirculation-tail"
+)
+
+private fun isWsjSourceLabel(sourceLabel: String?): Boolean {
+    val lower = sourceLabel?.lowercase(Locale.US) ?: return false
+    return lower.contains("wsj.com") || lower.contains("dowjones.com")
+}
+
+private fun isNytSourceLabel(sourceLabel: String?): Boolean {
+    val lower = sourceLabel?.lowercase(Locale.US) ?: return false
+    return lower.contains("nytimes.com") || lower.contains("nyti.ms")
+}
 
 internal fun classifyArticleChromeBlock(
     text: String,
@@ -59,7 +148,7 @@ internal fun classifyArticleChromeBlock(
         }
     }
 
-    val inlineReason = articleChromeInlineSkipReason(normalized, blockType, source)
+    val inlineReason = articleChromeInlineSkipReason(normalized, blockType, source, sourceLabel)
     if (inlineReason != null) {
         return ArticleChromeDecision(ArticleChromeDecisionType.SKIP_INLINE_CHROME, inlineReason)
     }
@@ -70,6 +159,30 @@ internal fun classifyArticleChromeBlock(
     }
 
     return ArticleChromeDecision(ArticleChromeDecisionType.KEEP_ARTICLE, "article")
+}
+
+internal fun stripInlineArticleChromeFragments(
+    text: String,
+    sourceLabel: String? = null
+): String {
+    var current = normalizeWebBlockTextForHeuristics(text)
+    if (current.isBlank()) {
+        return ""
+    }
+
+    current = ARTICLE_CHROME_MAILTO_REGEX.replace(current, " ")
+    if (isWsjSourceLabel(sourceLabel)) {
+        WSJ_INLINE_FRAGMENT_PATTERNS.forEach { pattern ->
+            current = pattern.replace(current, " ")
+        }
+    }
+    if (isNytSourceLabel(sourceLabel)) {
+        NYT_INLINE_FRAGMENT_PATTERNS.forEach { pattern ->
+            current = pattern.replace(current, " ")
+        }
+    }
+
+    return normalizeWebBlockTextForHeuristics(current)
 }
 
 internal fun isArticleChromeInlineSkippable(
@@ -100,17 +213,39 @@ internal fun isArticleChromeTerminalTail(
 private fun articleChromeInlineSkipReason(
     normalized: String,
     blockType: ReaderBlockType,
-    source: ArticleChromeSource
+    source: ArticleChromeSource,
+    sourceLabel: String? = null
 ): String? {
     val lower = normalized.lowercase(Locale.US)
     val padded = " $lower "
 
-    if (looksLikeSubstackProfileOrRecommendationChromeShared(normalized)) {
+    if (looksLikeSubstackProfileOrRecommendationChrome(normalized)) {
         return "substack-profile-or-recommendation"
     }
 
     if (lower in setOf("media", "credit", "credit...", "advertisement", "sponsored", "ad choices")) {
         return "media-or-ad-label"
+    }
+
+    if (isWsjSourceLabel(sourceLabel) && looksLikeWsjUtilityChrome(normalized)) {
+        return "wsj-utility-chrome"
+    }
+
+    // WSJ's mid-article reader-prompt box ("SHARE YOUR THOUGHTS … Join the
+    // conversation below."). Interface phrasing, not prose — safe to gate on both.
+    if (isWsjSourceLabel(sourceLabel)) {
+        val wsjLower = normalized.lowercase(Locale.US)
+        if (wsjLower.startsWith("share your thoughts") && wsjLower.contains("join the conversation")) {
+            return "wsj-share-your-thoughts"
+        }
+    }
+
+    if (isNytSourceLabel(sourceLabel) && looksLikeNytArticleChrome(normalized)) {
+        return "nyt-article-chrome"
+    }
+
+    if (looksLikeArticleChromeMediaCaption(normalized)) {
+        return "media-caption"
     }
 
     val exactLabels = setOf(
@@ -133,7 +268,14 @@ private fun articleChromeInlineSkipReason(
         "jot something down",
         "print",
         "email",
-        "copy link"
+        "copy link",
+        "utility bar",
+        "quick summary",
+        "view more",
+        "read more",
+        "the wall street journal",
+        "powered by celtra",
+        "market data"
     )
     if (lower in exactLabels) {
         return "short-action-label"
@@ -148,8 +290,7 @@ private fun articleChromeInlineSkipReason(
         "listen to this post",
         "listen in the app",
         "read in the app",
-        "listen ",
-        "listen \u00b7",
+        "listen ·",
         "share this",
         "share article",
         "share on ",
@@ -165,8 +306,14 @@ private fun articleChromeInlineSkipReason(
         "next article",
         "previous article",
         "new york times homepage",
-        "skip to site index",
-        "give the times"
+        "skip to ",
+        "skip to...",
+        "give the times",
+        "author page for ",
+        "market data powered by celtra",
+        "powered by celtra",
+        "get wsj",
+        "mailto:"
     )
     if (inlinePrefixes.any { lower == it.trim() || lower.startsWith(it) }) {
         return "inline-action-or-navigation"
@@ -188,26 +335,14 @@ private fun articleChromeInlineSkipReason(
         return "read-time"
     }
 
-    val socialTokens = listOf(
-        "facebook",
-        "twitter",
-        "x",
-        "linkedin",
-        "reddit",
-        "whatsapp",
-        "telegram",
-        "threads",
-        "email",
-        "print",
-        "copy link",
-        "share"
-    )
-    val socialMatches = socialTokens.count { token ->
-        lower == token || padded.contains(" $token ")
+    if (ARTICLE_CHROME_LISTEN_DURATION_REGEX.matches(lower)) {
+        return "listen-duration"
     }
-    if (normalized.length <= 220 && socialMatches >= 2) {
-        return "social-link-cluster"
-    }
+
+    // Share rows and action bars are label runs without sentence punctuation.
+    // Anything that ends like a sentence is treated as prose and kept.
+    val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
+        normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
 
     val actionTokens = setOf(
         "share", "sharing", "comment", "comments", "reply", "replies", "save", "bookmark",
@@ -215,11 +350,67 @@ private fun articleChromeInlineSkipReason(
         "linkedin", "reddit", "whatsapp", "telegram", "threads", "open", "app", "menu"
     )
     val tokens = lower
-        .split(Regex("""\s+"""))
+        .split(ARTICLE_CHROME_TOKEN_SPLIT_REGEX)
         .map { it.trim(',', '.', ':', ';', '!', '?', '(', ')', '[', ']', '"', '\'') }
         .filter { it.isNotBlank() }
-    if (normalized.length <= 180 && tokens.count { it in actionTokens } >= 2 && tokens.size <= 12) {
+
+    val socialPlatformTokens = setOf(
+        "facebook",
+        "twitter",
+        "linkedin",
+        "reddit",
+        "whatsapp",
+        "telegram",
+        "threads",
+        "bluesky",
+        "instagram"
+    )
+    // Platform names must dominate the block: a dek like "Meta brings Threads to
+    // Facebook and Instagram" is prose; "Facebook Twitter LinkedIn" is a share row.
+    val socialMatches = tokens.count { it in socialPlatformTokens }
+    if (
+        !endsLikeSentence &&
+        normalized.length <= 220 &&
+        tokens.size <= 12 &&
+        socialMatches >= 2 &&
+        (socialMatches + tokens.count { it in actionTokens && it !in socialPlatformTokens }) * 2 >= tokens.size
+    ) {
+        return "social-link-cluster"
+    }
+    val actionMatches = tokens.count { it in actionTokens }
+    if (
+        !endsLikeSentence &&
+        normalized.length <= 180 &&
+        (actionMatches >= 3 || (actionMatches >= 2 && tokens.size <= 6)) &&
+        tokens.size <= 12
+    ) {
         return "utility-action-cluster"
+    }
+
+    // Footer link rows like "Site Map Privacy Policy Terms of Service Contact".
+    // Threshold is four so a topical heading ("Privacy Policy Terms Explained") survives.
+    val siteUtilityTokens = setOf(
+        "site", "index", "information", "privacy", "policy", "terms", "service", "contact",
+        "accessibility", "about", "help", "center", "customer", "support"
+    )
+    if (
+        !endsLikeSentence &&
+        normalized.length <= 180 &&
+        tokens.size <= 10 &&
+        tokens.count { it in siteUtilityTokens } >= 4
+    ) {
+        return "site-utility-cluster"
+    }
+
+    // Multi-word headings made up entirely of action words ("Share Follow", "Comments 12").
+    // Single-word headings are excluded: an article about X or Threads may legitimately
+    // use the platform name alone as a heading.
+    if (
+        blockType == ReaderBlockType.Heading &&
+        tokens.size in 2..4 &&
+        tokens.all { it in actionTokens || it.all(Char::isDigit) }
+    ) {
+        return "heading-action-label"
     }
 
     if (source == ArticleChromeSource.ACCESSIBILITY && normalized.length <= 180) {
@@ -248,21 +439,45 @@ private fun articleChromeTerminalTailReason(
     blockType: ReaderBlockType,
     sourceLabel: String?
 ): String? {
-    if (normalized.isBlank() || normalized.length > 320) {
+    if (normalized.isBlank()) {
         return null
     }
 
     val lower = normalized.lowercase(Locale.US)
+
+    // Copyright footers need both a copyright marker and a rights/publisher phrase;
+    // a body paragraph that merely discusses copyright must not truncate the article.
+    if (normalized.length <= 400) {
+        val mentionsCopyright = lower.contains("copyright") || normalized.contains("©")
+        if (
+            lower.startsWith("market data powered by celtra") ||
+            (mentionsCopyright && (lower.contains("all rights reserved") || lower.contains("dow jones & company")))
+        ) {
+            return "copyright-footer"
+        }
+    }
+
+    if (normalized.length > 320) {
+        return null
+    }
+
     if (lower.startsWith("comment by ") || lower.startsWith("reply by ")) {
         return "comment-thread"
+    }
+
+    // Bare labels get their own reason: NYT floats a standalone "Comments" chip
+    // mid-article, so the capture path treats it as rescuable, while the phrase
+    // markers below always mean a real comment section is starting.
+    if (lower == "comments" || lower == "discussion") {
+        return "comments-label"
     }
 
     val terminalExact = setOf(
         "discussion about this post",
         "join the discussion",
         "start the conversation",
-        "comments",
-        "discussion"
+        "further reading",
+        "subscriptions"
     )
     if (lower in terminalExact) {
         return "discussion-tail"
@@ -273,11 +488,11 @@ private fun articleChromeTerminalTailReason(
         "site map",
         "site index",
         "site information",
-        "subscriptions",
         "skip advertisement",
         "see more on:",
         "t brand studio",
-        "nytco"
+        "nytco",
+        "market data powered by celtra"
     )
     if (terminalPrefixes.any { lower == it || lower.startsWith(it) }) {
         return "footer-tail"
@@ -295,7 +510,40 @@ private fun articleChromeTerminalTailReason(
         return "footer-token-cluster"
     }
 
+    if (isWsjSourceLabel(sourceLabel)) {
+        if (lower.contains("get wsj's") || lower.startsWith("get wsj")) {
+            return "wsj-newsletter-tail"
+        }
+        if (lower.startsWith("appeared in the") && lower.contains("print edition")) {
+            return "wsj-print-edition-tail"
+        }
+        if (
+            lower.contains("is a reporter for the wall street journal") ||
+            lower.contains("joined the journal as")
+        ) {
+            return "author-bio-tail"
+        }
+    }
+
+    if (isNytSourceLabel(sourceLabel)) {
+        if (lower.startsWith("a version of this article appears in print")) {
+            return "nyt-print-edition-tail"
+        }
+        val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
+            normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
+        // "Our Coverage of …" hub cards end the readable article; a prose sentence
+        // discussing the paper's coverage ends with punctuation and is kept.
+        if (!endsLikeSentence && lower.startsWith("our coverage of")) {
+            return "nyt-coverage-hub-tail"
+        }
+        if (lower == "editors' picks" || lower == "editors’ picks" || lower == "most popular") {
+            return "nyt-recirculation-tail"
+        }
+    }
+
     if (blockType == ReaderBlockType.Heading) {
+        // Match heading starts only: "More From The Verge" is navigation,
+        // "Why You Should Read More Books" is an article heading.
         val terminalHeadings = listOf(
             "related articles",
             "related reading",
@@ -307,7 +555,11 @@ private fun articleChromeTerminalTailReason(
             "latest posts",
             "latest news"
         )
-        if (terminalHeadings.any { marker -> lower == marker || lower.contains(marker) }) {
+        if (
+            terminalHeadings.any { marker ->
+                lower == marker || lower.startsWith("$marker ") || lower.startsWith("$marker:")
+            }
+        ) {
             return "terminal-heading"
         }
     }
@@ -335,12 +587,123 @@ private fun articleChromeUnsafeJunkReason(normalized: String): String? {
         "doubleclick",
         "googlesyndication",
         "cookie policy",
-        "all rights reserved"
+        "powered by celtra"
     )
     return unsafeFragments.firstOrNull { lower.contains(it) }?.let { "unsafe-$it" }
 }
 
-private fun looksLikeSubstackProfileOrRecommendationChromeShared(text: String): Boolean {
+private fun looksLikeWsjUtilityChrome(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 360) {
+        return false
+    }
+
+    // Ticker strips and widget rows are label runs; WSJ markets prose
+    // ("The Nikkei and Kospi both fell 2% on Friday.") ends like a sentence.
+    if (
+        normalized.endsWith(".") || normalized.endsWith("!") ||
+        normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
+    ) {
+        return false
+    }
+
+    val tickerMatches = ARTICLE_CHROME_MARKET_TICKER_REGEX.findAll(normalized).count()
+    if (tickerMatches >= 2) {
+        return true
+    }
+    if (tickerMatches >= 1 && normalized.length <= 80) {
+        return true
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val widgetTokens = listOf(
+        "quick summary",
+        "utility bar",
+        "author page for",
+        "wsj's ai newsletter",
+        "powered by celtra",
+        "print edition",
+        "view more",
+        "read more"
+    )
+    return widgetTokens.count { lower.contains(it) } >= 2
+}
+
+// A block that IS a photo credit and nothing else ("Doug Mills/The New York Times",
+// "DENIS BALIBOUSE/REUTERS", "Credit...Getty Images"). Used by the capture trimmer
+// to also drop the caption sentence that immediately precedes it.
+internal fun isStandalonePhotoCreditLine(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.length !in 6..90) {
+        return false
+    }
+    val lower = normalized.lowercase(Locale.US)
+    // Whole-block, name-token-shaped matches only: a merged caption+credit block
+    // must NOT count, or the block before it (typically the headline) would be
+    // dropped as a caption.
+    return lower.startsWith("credit") ||
+        ARTICLE_CHROME_STANDALONE_CAPS_CREDIT_REGEX.matches(normalized) ||
+        ARTICLE_CHROME_STANDALONE_TITLECASE_CREDIT_REGEX.matches(normalized) ||
+        ARTICLE_CHROME_FOR_PUBLISHER_CREDIT_REGEX.matches(normalized)
+}
+
+private fun looksLikeArticleChromeMediaCaption(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.length !in 12..280) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    if (
+        lower.startsWith("photo:") ||
+        lower.startsWith("photograph:") ||
+        lower.startsWith("photo illustration:") ||
+        lower.startsWith("illustration:") ||
+        lower.startsWith("photo credit") ||
+        lower.startsWith("image credit") ||
+        lower.startsWith("credit...")
+    ) {
+        return true
+    }
+
+    return ARTICLE_CHROME_CAPTION_CREDIT_REGEX.containsMatchIn(normalized) ||
+        ARTICLE_CHROME_TITLECASE_CREDIT_REGEX.containsMatchIn(normalized) ||
+        ARTICLE_CHROME_FOR_PUBLISHER_CREDIT_REGEX.matches(normalized)
+}
+
+// NYT interface blocks in rendered captures. Every entry is exact or anchored to
+// button/boilerplate phrasing that does not begin prose.
+private fun looksLikeNytArticleChrome(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.isBlank() || normalized.length > 360) {
+        return false
+    }
+
+    val lower = normalized.lowercase(Locale.US)
+    val exactLabels = setOf(
+        "share full article",
+        "supported by",
+        "skip advertisement",
+        "advertisement",
+        "transcript",
+        "new york times audio"
+    )
+    if (lower in exactLabels) {
+        return true
+    }
+
+    val chromePrefixes = listOf(
+        "you have a preview view of this article",
+        "listen to this article",
+        "thanks for reading the times",
+        "read in the new york times audio app",
+        "sign up for the ",
+        "already a subscriber"
+    )
+    return chromePrefixes.any { lower == it.trim() || lower.startsWith(it) }
+}
+
+internal fun looksLikeSubstackProfileOrRecommendationChrome(text: String): Boolean {
     val normalized = normalizeWebBlockTextForHeuristics(text)
     if (normalized.isBlank() || normalized.length > 520) {
         return false
@@ -373,7 +736,6 @@ private fun looksLikeSubstackProfileOrRecommendationChromeShared(text: String): 
         (
             lower.contains("all the rest is commentary") ||
                 lower.contains("substack") ||
-                lower.contains("avatar") ||
-                lower.contains("p(a|b)")
+                lower.contains("avatar")
             )
 }

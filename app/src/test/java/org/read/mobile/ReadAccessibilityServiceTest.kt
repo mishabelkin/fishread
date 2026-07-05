@@ -156,13 +156,25 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
-    fun shouldPreferCapturedBrowserPage_skipsNonPreferredHostsPdfAndSparsePages() {
-        assertFalse(
+    fun shouldPreferCapturedBrowserPage_usesSubstantialCapturesOnAnyHost() {
+        assertTrue(
             shouldPreferCapturedBrowserPage(
                 activePackageName = "com.android.chrome",
                 currentUrl = "https://www.argmin.net/p/engineering-architecture-a-syllabus",
                 combinedBlockCount = 8,
                 combinedChars = 3200
+            )
+        )
+    }
+
+    @Test
+    fun shouldPreferCapturedBrowserPage_skipsSparseCapturesPdfsAndNonBrowsers() {
+        assertFalse(
+            shouldPreferCapturedBrowserPage(
+                activePackageName = "com.android.chrome",
+                currentUrl = "https://www.argmin.net/p/engineering-architecture-a-syllabus",
+                combinedBlockCount = 4,
+                combinedChars = 900
             )
         )
         assertFalse(
@@ -206,8 +218,10 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
-    fun shouldUseExposedAccessibilityBlocks_skipsBrowserArticleCaptureButKeepsOtherCases() {
-        assertFalse(
+    fun shouldUseExposedAccessibilityBlocks_harvestsExposedTreeEverywhere() {
+        // WSJ/NYT previously captured visible-only text, which produced
+        // first-screen stubs whenever Chrome exposed no scroll target.
+        assertTrue(
             shouldUseExposedAccessibilityBlocks(
                 activePackageName = "com.android.chrome",
                 sourceLabel = "https://www.wsj.com/tech/ai/story"
@@ -837,6 +851,49 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun trimBrowserFallbackBlocks_stripsWsjChromeWithoutRepeatingBody() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "White House Opposes Anthropic's Plan to Expand Access to Mythos Model",
+                "Relationship is still complicated despite efforts from both sides to de-escalate",
+                "Dario Amodei, Anthropic CEO and co-founder, speaking at the World Economic Forum in January 2026.",
+                "Asia Dow, Author page for Robert McMillan Robert McMillan",
+                "ARTIFICIAL INTELLIGENCE Skip to... falling Nikkei, Author page for Amrith Ramkumar Amrith Ramkumar Hang Seng, Shanghai, BSE Sensex, rising Singapore, Kospi,",
+                "Anthropic Chief Executive Dario Amodei DENIS BALIBOUSE/REUTERS",
+                "Quick Summary View more",
+                "The White House opposes a plan from Anthropic to expand access to its powerful artificial-intelligence model Mythos, complicating the rollout of an AI tool capable of carrying out cyberattacks and sowing widespread disruptions online.",
+                "This summary was generated with AI and reviewed by an editor.",
+                "about how we use artificial intelligence in our journalism.",
+                "Anthropic recently proposed letting roughly 70 additional companies and organizations use Mythos, which would have brought the total number of entities with access to about 120, people familiar with the matter said. Administration officials told the company they oppose the move because of concerns about security, the people said. Some White House officials also worried that Anthropic wouldn't have access to enough Utility Bar computing power to serve that many more entities without hampering the government's ability to use it effectively, one of the people said.",
+                "The White House is involved in the rollout of Mythos because of the national-security risks posed by the model. Its ability to find and exploit software vulnerabilities has rattled government agencies and companies in recent weeks. The discussions between Anthropic and the White House are meant to address the risks and have served as an Utility Bar attempt to repair the relationship.",
+                "Anthropic recently proposed letting roughly 70 additional companies and organizations use Mythos, which would have brought the total number of entities with access to about 120, people familiar with the matter said. Administration officials told the company they oppose the move because of concerns about security, the people said. Some White House officials also worried that Anthropic wouldn't have access to enough computing power to serve that many more entities without hampering the government's ability to use it effectively, one of the people said.",
+                "The move by the White House to rebuff the request of Anthropic to let more organizations use Mythos shows that their relationship is still complicated despite efforts from both sides to ease tensions.",
+                "The Global AI Race Coverage of advancements in artificial intelligence, selected by the editors GET WSJ'S AI NEWSLETTER",
+                "Google Clears Pentagon to Use AI Tools in Classified Settings",
+                "Market Data Powered by Celtra Copyright 2026 Dow Jones & Company, Inc. All Rights Reserved. 87990cbe856818d5eddac44c7b1cdeb8",
+                "The move by the White House to rebuff the request of Anthropic to let more organizations use Mythos shows that their relationship is still complicated despite efforts from both sides to ease tensions."
+            ),
+            sourceLabel = "https://www.wsj.com/tech/ai/white-house-opposes-anthropics-plan-to-expand-access-to-mythos-model-dc281ab5"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("White House Opposes Anthropic"))
+        assertTrue(joined.contains("The White House opposes a plan from Anthropic"))
+        assertTrue(joined.contains("wouldn't have access to enough computing power"))
+        assertTrue(joined.contains("served as an attempt to repair the relationship"))
+        assertTrue(joined.contains("relationship is still complicated"))
+        assertFalse(joined.contains("Utility Bar"))
+        assertFalse(joined.contains("Quick Summary"))
+        assertFalse(joined.contains("ARTIFICIAL INTELLIGENCE Skip"))
+        assertFalse(joined.contains("DENIS BALIBOUSE"))
+        assertFalse(joined.contains("The Global AI Race"))
+        assertFalse(joined.contains("Google Clears Pentagon"))
+        assertFalse(joined.contains("Market Data Powered"))
+        assertEquals(1, trimmed.count { it.contains("Anthropic recently proposed") })
+        assertEquals(1, trimmed.count { it.contains("relationship is still complicated") })
+    }
+
+    @Test
     fun trimBrowserFallbackBlocks_returnsEmptyWhenOnlyChromeSurvives() {
         val trimmed = trimBrowserFallbackBlocks(
             listOf(
@@ -955,6 +1012,186 @@ class ReadAccessibilityServiceTest {
             ),
             parsed.blocks.map { it.text }
         )
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_cleansNytCaptureAndCollapsesScrollOverlap() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "The Reckoning at the Justice Department",
+                "President Biden at the White House on Tuesday. Doug Mills/The New York Times",
+                "Supported by",
+                "The investigation began quietly in March, SKIP ADVERTISEMENT with subpoenas issued to three former officials and a review of years of internal correspondence.",
+                "Comments",
+                "Our Coverage of the Justice Department",
+                "Prosecutors spent months reviewing financial records and interviewing witnesses across three states, building what one official described as",
+                "Prosecutors spent months reviewing financial records and interviewing witnesses across three states, building what one official described as the most complete picture yet of the scheme.",
+                "Share full article",
+                "The findings are expected to reach the attorney general before the end of the month, the people said.",
+                "A version of this article appears in print on Section A, Page 1 of the New York edition with the headline: The Reckoning.",
+                "Editors' Picks",
+                "36 Hours in Lisbon: A Perfect Weekend Itinerary"
+            ),
+            sourceLabel = "https://www.nytimes.com/2026/07/05/us/politics/example.html"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("The Reckoning at the Justice Department"))
+        assertTrue(joined.contains("began quietly in March, with subpoenas"))
+        assertTrue(joined.contains("most complete picture yet of the scheme"))
+        assertTrue(joined.contains("expected to reach the attorney general"))
+        assertFalse(joined.contains("SKIP ADVERTISEMENT"))
+        assertFalse(joined.contains("Doug Mills"))
+        assertFalse(joined.contains("Supported by"))
+        assertFalse(joined.contains("Share full article"))
+        assertFalse(joined.contains("appears in print"))
+        assertFalse(joined.contains("Editors' Picks"))
+        assertFalse(joined.contains("Lisbon"))
+        assertFalse(trimmed.any { it == "Comments" })
+        assertFalse(joined.contains("Our Coverage of the Justice Department"))
+        assertEquals(1, trimmed.count { it.contains("Prosecutors spent months") })
+    }
+
+    @Test
+    fun isThinBrowserCapture_flagsFirstScreenOnlyCaptures() {
+        val firstScreenBlocks = listOf(
+            "At Trump's Direction, Federal Agencies Are Abandoning Discrimination Cases",
+            "Kristian Thacker for The New York Times",
+            "President Trump has tried to scale back anti-discrimination regulations that date back decades. Federal agencies have heeded his call.",
+            "When Kenni Miller started as a shift manager in his local Sheetz convenience store in Altoona, Pa., he felt something that he rarely had as a Black man in the workplace."
+        )
+        val fullBlocks = (1..14).map { index ->
+            "Paragraph $index of the article continues the reporting with additional interviews, documents and context gathered over several weeks of work."
+        }
+
+        assertTrue(
+            isThinBrowserCapture(
+                browserUrl = "https://nytimes.com/2026/07/05/us/politics/example.html",
+                blocks = firstScreenBlocks,
+                capturedText = firstScreenBlocks.joinToString("\n\n")
+            )
+        )
+        assertFalse(
+            isThinBrowserCapture(
+                browserUrl = "https://nytimes.com/2026/07/05/us/politics/example.html",
+                blocks = fullBlocks,
+                capturedText = fullBlocks.joinToString("\n\n")
+            )
+        )
+        assertFalse(
+            isThinBrowserCapture(
+                browserUrl = null,
+                blocks = firstScreenBlocks,
+                capturedText = firstScreenBlocks.joinToString("\n\n")
+            )
+        )
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_keepsReadingPastMidArticleWsjNewsletterCard() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Regulators Circle the AI Chip Market",
+                "The first section of the article lays out how export controls reshaped the market over the past two years, according to analysts and company filings.",
+                "The Global AI Race Coverage of advancements in artificial intelligence, selected by the editors GET WSJ'S AI NEWSLETTER",
+                "SHARE YOUR THOUGHTS How should regulators weigh innovation against security? Join the conversation below.",
+                "The second section continues the reporting with interviews from three chip designers who described scrambling to redesign products for the new rules.",
+                "A final section describes what the companies expect from the next round of restrictions, which officials said could arrive before the end of the year.",
+                "The Global AI Race Coverage of advancements in artificial intelligence, selected by the editors GET WSJ'S AI NEWSLETTER",
+                "What to Read Next",
+                "Market Data Powered by Celtra Copyright 2026 Dow Jones & Company, Inc. All Rights Reserved."
+            ),
+            sourceLabel = "https://www.wsj.com/tech/ai/regulators-circle-chip-market"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("first section of the article"))
+        assertTrue(joined.contains("second section continues the reporting"))
+        assertTrue(joined.contains("final section describes what the companies expect"))
+        assertFalse(joined.contains("GET WSJ'S AI NEWSLETTER"))
+        assertFalse(joined.contains("SHARE YOUR THOUGHTS"))
+        assertFalse(joined.contains("What to Read Next"))
+        assertFalse(joined.contains("Market Data Powered"))
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_stripsWsjScrollAdMarkers() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Shares of the company fell four percent after the announcement was released to investors early on Friday morning.",
+                "Advertisement - Scroll to Continue",
+                "Analysts said the selloff reflected broader concerns about Advertisement - Scroll to Continue the durability of subscription revenue in the second half."
+            ),
+            sourceLabel = "https://www.wsj.com/business/media/example-story"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("fell four percent after the announcement"))
+        assertTrue(joined.contains("broader concerns about the durability of subscription revenue"))
+        assertFalse(joined.contains("Scroll to Continue"))
+    }
+
+    @Test
+    fun looksLikeNoisyAccessibilityBlock_dropsImageAltTextBlocks() {
+        val altText = block(
+            "A wide view of the courtroom with several officials seated at the defense table before the hearing began.",
+            top = 100, left = 0, bottom = 160,
+            className = "android.widget.Image"
+        )
+        val sameTextAsParagraph = block(
+            "A wide view of the courtroom with several officials seated at the defense table before the hearing began.",
+            top = 100, left = 0, bottom = 160
+        )
+
+        assertTrue(looksLikeNoisyAccessibilityBlock(altText))
+        assertFalse(looksLikeNoisyAccessibilityBlock(sameTextAsParagraph))
+    }
+
+    @Test
+    fun trimBrowserFallbackBlocks_dropsCaptionBlocksBeforeStandaloneCredits() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "The article begins with a substantial paragraph describing the policy shift and its immediate consequences for agencies.",
+                "President Trump at the White House on Tuesday, shortly before the order was signed.",
+                "Doug Mills/The New York Times",
+                "“We are going to enforce the law evenly,” the president said during the signing ceremony at the White House.",
+                "Kristian Thacker for The New York Times",
+                "A closing paragraph explains how the agencies plan to implement the directive over the coming months."
+            ),
+            sourceLabel = "https://www.nytimes.com/2026/07/05/us/politics/example.html"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("article begins with a substantial paragraph"))
+        assertTrue(joined.contains("enforce the law evenly"))
+        assertTrue(joined.contains("closing paragraph explains"))
+        assertFalse(joined.contains("shortly before the order was signed"))
+        assertFalse(joined.contains("Doug Mills"))
+        assertFalse(joined.contains("Kristian Thacker"))
+    }
+
+    @Test
+    fun looksLikeNoisyAccessibilityBlock_keepsProseStartingWithLikeOrSave() {
+        val likeProse = block(
+            "Like most economists, she expected the tariffs to raise consumer prices.",
+            top = 100, left = 0, bottom = 140
+        )
+        val saveProse = block(
+            "Save for the tariff question, the talks went smoothly for both delegations.",
+            top = 150, left = 0, bottom = 190
+        )
+        val likeLabel = block("Like", top = 200, left = 0, bottom = 220)
+        val shortSignUp = block("Sign up for our newsletter", top = 230, left = 0, bottom = 250)
+        val longSignUpProse = block(
+            "Sign up sheets circulated through the union hall for three days during the strike.",
+            top = 260, left = 0, bottom = 300
+        )
+
+        assertFalse(looksLikeNoisyAccessibilityBlock(likeProse))
+        assertFalse(looksLikeNoisyAccessibilityBlock(saveProse))
+        assertTrue(looksLikeNoisyAccessibilityBlock(likeLabel))
+        assertTrue(looksLikeNoisyAccessibilityBlock(shortSignUp))
+        assertFalse(looksLikeNoisyAccessibilityBlock(longSignUpProse))
     }
 
     private fun block(

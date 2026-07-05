@@ -131,6 +131,74 @@ class ReaderDocumentLoaderHeuristicsTest {
     }
 
     @Test
+    fun cleanupExtractedWebBlocks_keepsProseStartingWithChromeLikeWords() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Paragraph, "Read more than one study before deciding which supplement to trust."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Subscribers revolted when the paywall doubled overnight."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Xbox sales fell twelve percent."),
+            ReaderBlock(ReaderBlockType.Heading, "Why Comments Sections Die"),
+            ReaderBlock(ReaderBlockType.Paragraph, "Discussions between the two governments continued through the weekend.")
+        )
+
+        val cleaned = cleanupExtractedWebBlocksForHeuristics(
+            blocks = blocks,
+            titleText = "Sample title"
+        )
+
+        assertEquals(blocks.map { it.text }, cleaned.map { it.text })
+    }
+
+    @Test
+    fun cleanupExtractedWebBlocks_stillRemovesStandaloneChromeLabels() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Paragraph, "The article opens with a substantial paragraph that anchors the body content."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Subscribe now"),
+            ReaderBlock(ReaderBlockType.Paragraph, "Newsletter"),
+            ReaderBlock(ReaderBlockType.Paragraph, "The closing paragraph carries the final argument of the piece.")
+        )
+
+        val cleaned = cleanupExtractedWebBlocksForHeuristics(
+            blocks = blocks,
+            titleText = "Sample title"
+        )
+
+        assertEquals(
+            listOf(
+                "The article opens with a substantial paragraph that anchors the body content.",
+                "The closing paragraph carries the final argument of the piece."
+            ),
+            cleaned.map { it.text }
+        )
+    }
+
+    @Test
+    fun cleanupExtractedWebBlocks_rescuesMidArticleCommentsChipOnNyt() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Paragraph, "The first paragraph of the story describes the scene at the courthouse in considerable detail for the reader."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Comments"),
+            ReaderBlock(ReaderBlockType.Paragraph, "The second paragraph continues with testimony from three witnesses who appeared before the panel on Tuesday."),
+            ReaderBlock(ReaderBlockType.Paragraph, "The third paragraph explains what the ruling means for the agencies involved and for pending cases nationwide."),
+            ReaderBlock(ReaderBlockType.Paragraph, "A version of this article appears in print on Section A, Page 1 of the New York edition."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Editors' Picks"),
+            ReaderBlock(ReaderBlockType.Paragraph, "36 Hours in Lisbon")
+        )
+
+        val cleaned = cleanupExtractedWebBlocksForHeuristics(
+            blocks = blocks,
+            titleText = "Sample title",
+            sourceLabel = "https://www.nytimes.com/2026/07/05/us/politics/example.html"
+        )
+
+        val joined = cleaned.joinToString("\n") { it.text }
+        assertTrue(joined.contains("first paragraph of the story"))
+        assertTrue(joined.contains("second paragraph continues"))
+        assertTrue(joined.contains("third paragraph explains"))
+        assertFalse(cleaned.any { it.text == "Comments" })
+        assertFalse(joined.contains("appears in print"))
+        assertFalse(joined.contains("Lisbon"))
+    }
+
+    @Test
     fun cleanupExtractedWebBlocks_mergesContinuationParagraphs() {
         val blocks = listOf(
             ReaderBlock(
@@ -348,7 +416,8 @@ class ReaderDocumentLoaderHeuristicsTest {
 
         val cleaned = cleanupExtractedWebBlocksForHeuristics(
             blocks = blocks,
-            titleText = "Example title"
+            titleText = "Example title",
+            sourceLabel = "https://www.wsj.com/articles/eli-lilly-centessa"
         )
 
         assertEquals(1, cleaned.size)

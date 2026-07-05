@@ -7,8 +7,6 @@ data class BrowserOpenFallbackCapture(
 )
 
 private const val BROWSER_OPEN_FALLBACK_MIN_CHARS = 80
-private const val BROWSER_OPEN_WEAK_REMOTE_MAX_CHARS = 220
-private const val BROWSER_OPEN_WEAK_REMOTE_MAX_PARAGRAPHS = 1
 private const val BROWSER_OPEN_SUBSTANTIVE_PARAGRAPH_CHARS = 180
 private const val BROWSER_OPEN_SUBSTANTIVE_PARAGRAPH_CHARS_WITH_HEADING = 120
 private const val BROWSER_OPEN_CAPTURE_SCORE_MARGIN = 160
@@ -98,6 +96,56 @@ internal fun isSubstantiveBrowserOpenFallbackCapture(
     return scoreBrowserOpenFallbackCapture(capture).isSubstantive
 }
 
+// A cached WEB document this small is almost certainly a truncated first-screen
+// capture (title + credit + dek + lede), not a real article. Callers re-extract
+// when they can and use it only as an offline last resort.
+private const val TRUNCATED_WEB_DOCUMENT_MAX_PARAGRAPHS = 4
+private const val TRUNCATED_WEB_DOCUMENT_MAX_CHARS = 2_000
+
+internal fun isLikelyTruncatedWebDocument(document: ReaderDocument): Boolean {
+    if (document.kind != DocumentKind.WEB) {
+        return false
+    }
+    val bodyBlocks = document.displayBlocks.filter {
+        it.type == ReaderBlockType.Paragraph || it.type == ReaderBlockType.Heading
+    }
+    val paragraphCount = bodyBlocks.count { it.type == ReaderBlockType.Paragraph }
+    val contentLength = bodyBlocks.sumOf { it.text.length }
+    return paragraphCount <= TRUNCATED_WEB_DOCUMENT_MAX_PARAGRAPHS &&
+        contentLength <= TRUNCATED_WEB_DOCUMENT_MAX_CHARS
+}
+
+// Login/paywall interstitials extract into a handful of interface sentences.
+// Only consulted for small documents, so contains-matching cannot reach prose.
+private val PAYWALL_INTERSTITIAL_MARKERS = listOf(
+    "enjoy unlimited access",
+    "to leave without signing in",
+    "subscribe to continue reading",
+    "you have reached your limit",
+    "you've reached your limit",
+    "log in to continue",
+    "sign in to continue",
+    "create your free account",
+    "already a subscriber",
+    "subscribe for full access"
+)
+
+internal fun looksLikePaywallInterstitialWebDocument(document: ReaderDocument): Boolean {
+    if (document.kind != DocumentKind.WEB) {
+        return false
+    }
+    val bodyBlocks = document.displayBlocks.filter {
+        it.type == ReaderBlockType.Paragraph || it.type == ReaderBlockType.Heading
+    }
+    if (bodyBlocks.size > 8 || bodyBlocks.sumOf { it.text.length } > 3_000) {
+        return false
+    }
+    return bodyBlocks.any { block ->
+        val lower = block.text.lowercase()
+        PAYWALL_INTERSTITIAL_MARKERS.any { marker -> lower.contains(marker) }
+    }
+}
+
 internal fun shouldPreferBrowserFallbackDocument(
     remoteDocument: ReaderDocument,
     fallbackCapture: BrowserOpenFallbackCapture?
@@ -110,16 +158,15 @@ internal fun shouldPreferBrowserFallbackDocument(
         return false
     }
 
-    val paragraphCount = remoteDocument.displayBlocks.count { it.type == ReaderBlockType.Paragraph }
-    val headingCount = remoteDocument.displayBlocks.count { it.type == ReaderBlockType.Heading }
     val contentLength = remoteDocument.displayBlocks
         .filter { it.type == ReaderBlockType.Paragraph || it.type == ReaderBlockType.Heading }
         .sumOf { it.text.length }
 
-    val weakRemoteDocument =
-        paragraphCount <= BROWSER_OPEN_WEAK_REMOTE_MAX_PARAGRAPHS &&
-            contentLength <= BROWSER_OPEN_WEAK_REMOTE_MAX_CHARS &&
-            headingCount <= 3
+    // The remote fetch loses to the rendered-page capture when it produced a
+    // first-screen-sized stub or a login/paywall interstitial (NYT serves
+    // "Enjoy unlimited access to all of The Times." to anonymous fetches).
+    val weakRemoteDocument = isLikelyTruncatedWebDocument(remoteDocument) ||
+        looksLikePaywallInterstitialWebDocument(remoteDocument)
 
     return weakRemoteDocument && fallback.text.length > contentLength + 40
 }

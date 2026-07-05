@@ -54,6 +54,110 @@ class ReaderDocumentLoaderWebCleanupTest {
     }
 
     @Test
+    fun loadFromHtml_keepsLongformParagraphsOver1200Chars() {
+        val longParagraph = buildString {
+            append("The negotiations stretched across three administrations and touched nearly every ministry in the capital. ")
+            while (length < 1500) {
+                append("Diplomats who attended the sessions described a process that lurched between optimism and collapse, with each side convinced the other would blink first. ")
+            }
+        }.trim()
+        val html = """
+            <html>
+              <head><title>Longform example</title></head>
+              <body>
+                <article>
+                  <p>The opening paragraph sets the scene with enough substance to be kept by the extractor.</p>
+                  <p>$longParagraph</p>
+                  <p>The closing paragraph wraps up the narrative and should also remain in the output.</p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/longform")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("negotiations stretched across three administrations"))
+        assertTrue(joinedBody.contains("lurched between optimism and collapse"))
+        assertTrue(joinedBody.contains("closing paragraph wraps up the narrative"))
+    }
+
+    @Test
+    fun loadFromHtml_keepsPublisherNamesInProseOnOtherSources() {
+        val html = """
+            <html>
+              <head><title>Media business news</title></head>
+              <body>
+                <article>
+                  <p>Bloomberg reported on Friday that the company plans to cut a thousand jobs across its divisions.</p>
+                  <p>Shares rose after the results were first reported by The Wall Street Journal</p>
+                  <p>The move follows sustained pressure from activist investors, people familiar with the matter said.</p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://www.nytimes.com/2026/07/04/business/example.html")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("Bloomberg reported on Friday"))
+        assertTrue(joinedBody.contains("first reported by The Wall Street Journal"))
+        assertTrue(joinedBody.contains("sustained pressure from activist investors"))
+    }
+
+    @Test
+    fun loadFromHtml_skipsMidArticleCreditsWithoutTruncatingRemainder() {
+        val html = """
+            <html>
+              <head><title>Interactive feature</title></head>
+              <body>
+                <article>
+                  <p>The first chapter of the feature describes the flood and the days that followed it.</p>
+                  <p>Reporting was contributed by Julie Tate, John Smith and Maria Lopez in Washington.</p>
+                  <p>The second chapter of the feature follows the rebuilding effort through the winter months.</p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/interactive")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("first chapter of the feature"))
+        assertTrue(joinedBody.contains("second chapter of the feature"))
+        assertFalse(joinedBody.contains("Reporting was contributed by"))
+    }
+
+    @Test
+    fun loadFromHtml_keepsProseStartingWithSubscriptionsAndCredit() {
+        val html = """
+            <html>
+              <head><title>Streaming business</title></head>
+              <body>
+                <article>
+                  <p>Subscriptions to streaming services fell eight percent in the second quarter of the year.</p>
+                  <p>Analysts blamed password-sharing crackdowns for most of the decline in the quarter.</p>
+                  <p>Credit rating agencies warned that corporate defaults could rise sharply this year.</p>
+                  <p>Image recognition systems have improved dramatically over the past five years of research.</p>
+                </article>
+              </body>
+            </html>
+        """.trimIndent()
+
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val document = loader.loadFromHtml(html, sourceLabel = "https://example.com/streaming")
+        val joinedBody = document.blocks.joinToString("\n") { it.text }
+
+        assertTrue(joinedBody.contains("Subscriptions to streaming services fell"))
+        assertTrue(joinedBody.contains("Analysts blamed password-sharing crackdowns"))
+        assertTrue(joinedBody.contains("Credit rating agencies warned"))
+        assertTrue(joinedBody.contains("Image recognition systems have improved"))
+    }
+
+    @Test
     fun loadFromHtml_stripsLooseSocialCaptionAndStopsBeforeCommentThread() {
         val html = """
             <html>

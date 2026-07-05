@@ -135,6 +135,13 @@ internal fun shouldPreferBrowserRenderedCaptureForUrl(url: String): Boolean {
     }
 }
 
+// A substantial rendered capture is preferred for any site: re-downloading a page
+// the browser is already showing costs 1-4s on ordinary articles and 10-40s on
+// bot-protected ones. Tuned hosts (WSJ/NYT) keep their lower threshold; other
+// sites need a clearly article-sized capture before skipping the network fetch.
+private const val GENERAL_RENDERED_CAPTURE_MIN_BLOCKS = 6
+private const val GENERAL_RENDERED_CAPTURE_MIN_CHARS = 1_500
+
 internal fun shouldPreferCapturedBrowserPage(
     activePackageName: String,
     currentUrl: String,
@@ -144,11 +151,16 @@ internal fun shouldPreferCapturedBrowserPage(
     if (!looksLikeBrowserPackage(activePackageName)) {
         return false
     }
-    if (!shouldPreferBrowserRenderedCaptureForUrl(currentUrl)) {
+    if (!looksLikeBrowserOpenableUrl(currentUrl) || looksLikePdfSessionDocumentId(currentUrl)) {
         return false
     }
 
-    return combinedBlockCount >= 2 && combinedChars >= 240
+    if (shouldPreferBrowserRenderedCaptureForUrl(currentUrl)) {
+        return combinedBlockCount >= 2 && combinedChars >= 240
+    }
+
+    return combinedBlockCount >= GENERAL_RENDERED_CAPTURE_MIN_BLOCKS &&
+        combinedChars >= GENERAL_RENDERED_CAPTURE_MIN_CHARS
 }
 
 internal fun shouldAttemptAccessibilityAutoScroll(
@@ -179,15 +191,12 @@ internal fun shouldUseExposedAccessibilityBlocks(
     activePackageName: String,
     sourceLabel: String?
 ): Boolean {
-    val normalizedSource = sourceLabel?.trim().orEmpty()
-    if (!looksLikeBrowserPackage(activePackageName)) {
-        return true
-    }
-    if (!shouldPreferBrowserRenderedCaptureForUrl(normalizedSource)) {
-        return true
-    }
-
-    return false
+    // Browsers expose far more of the document in the accessibility tree than is
+    // visible on screen — often the entire loaded article. The old carve-out that
+    // captured visible-only text on WSJ/NYT produced first-screen stubs whenever
+    // auto-scroll found no scroll target; the chrome trimming is now strong enough
+    // to clean the full exposed tree on those sites too.
+    return true
 }
 
 internal fun shouldReopenReaderForCurrentPdfUrl(
@@ -390,10 +399,15 @@ private fun sanitizeAccessibilityUrl(url: String): String {
 class ReadAccessibilityService : AccessibilityService() {
     companion object {
         private const val LOG_TAG = "ReadAccessibility"
-        private const val MAX_AUTO_SCROLL_STEPS = 10
-        private const val MAX_STALLED_SCROLL_STEPS = 2
-        private const val SCROLL_SETTLE_DELAY_MS = 420L
-        private const val NEXT_SCROLL_DELAY_MS = 70L
+        // WSJ-style pages virtualize: text only enters the accessibility tree as
+        // it renders, and rendering lags each scroll by up to ~1s. A short settle
+        // or an early stall exit truncates long articles to fragments. The step
+        // cap governs only worst-case length — reaching the page bottom
+        // (scroll action returns false) still ends the capture immediately.
+        private const val MAX_AUTO_SCROLL_STEPS = 36
+        private const val MAX_STALLED_SCROLL_STEPS = 4
+        private const val SCROLL_SETTLE_DELAY_MS = 900L
+        private const val NEXT_SCROLL_DELAY_MS = 90L
         private const val BROWSER_URL_TRACK_MAX_AGE_MS = 60_000L
         private const val BROWSER_URL_TRACK_THROTTLE_MS = 1_000L
     }
@@ -694,7 +708,8 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun finishCapture(session: AccessibilityCaptureSession) {
         activeCaptureSession = null
-        val openBlocks = if (session.sourceLabel?.let(::looksLikeBrowserOpenableUrl) == true) {
+        val browserUrl = session.sourceLabel?.takeIf(::looksLikeBrowserOpenableUrl)
+        val openBlocks = if (browserUrl != null) {
             trimBrowserFallbackBlocks(
                 session.blocks
                     .filter { it.isNotBlank() }
@@ -705,26 +720,35 @@ class ReadAccessibilityService : AccessibilityService() {
             session.blocks
         }
         val capturedText = openBlocks.joinToString("\n\n").trim()
-        if (capturedText.length < 120) {
-            session.sourceLabel
-                ?.takeIf(::looksLikeBrowserOpenableUrl)
-                ?.let { fallbackUrl ->
-                    val fallbackCapture = buildBrowserFallbackCaptureFromBlocks(
-                        currentUrl = fallbackUrl,
-                        blocks = openBlocks
+        // A thin browser capture means the page never scrolled into the a11y tree
+        // (Chrome often exposes no usable scroll target): first-screen text only —
+        // title, credit, byline, lede. Opening that as the article silently
+        // truncates it; route through the network fetch instead and keep the thin
+        // capture only as the fallback.
+        if (capturedText.length < 120 || isThinBrowserCapture(browserUrl, openBlocks, capturedText)) {
+            browserUrl?.let { fallbackUrl ->
+                val fallbackCapture = buildBrowserFallbackCaptureFromBlocks(
+                    currentUrl = fallbackUrl,
+                    blocks = openBlocks
+                )
+                Log.i(
+                    LOG_TAG,
+                    "Capture too thin for $fallbackUrl (${capturedText.length} chars); opening URL with capture backup"
+                )
+                startActivity(
+                    ReaderAccessibilityIntents.createOpenUrlIntent(
+                        context = this,
+                        url = fallbackUrl,
+                        fallbackCapture = fallbackCapture
                     )
-                    startActivity(
-                        ReaderAccessibilityIntents.createOpenUrlIntent(
-                            context = this,
-                            url = fallbackUrl,
-                            fallbackCapture = fallbackCapture
-                        )
-                    )
-                    showToast(getString(R.string.accessibility_capture_opened))
-                    return
-                }
-            showToast(getString(R.string.accessibility_capture_no_text))
-            return
+                )
+                showToast(getString(R.string.accessibility_capture_opened))
+                return
+            }
+            if (capturedText.length < 120) {
+                showToast(getString(R.string.accessibility_capture_no_text))
+                return
+            }
         }
 
         val title = openBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
@@ -1146,12 +1170,15 @@ internal fun trimBrowserFallbackBlocks(
     val startIndex = findBrowserFallbackStartIndex(blocks)
     val afterStart = blocks.drop(startIndex)
     val trimmed = mutableListOf<String>()
+    val trimmedKeys = mutableListOf<String>()
+    val seenBlockKeys = mutableSetOf<String>()
     var bodyStarted = false
 
-    for (block in afterStart) {
-        var normalized = block.replace(Regex("\\s+"), " ").trim()
+    for ((index, block) in afterStart.withIndex()) {
+        var normalized = block.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
         val terminalBoxTrim = trimEconomistAccessibilityTerminalBoxAndTail(normalized, sourceLabel)
         normalized = terminalBoxTrim.text
+        normalized = stripInlineArticleChromeFragments(normalized, sourceLabel)
         if (normalized.isBlank()) {
             if (terminalBoxTrim.foundTerminalBox) {
                 break
@@ -1159,21 +1186,71 @@ internal fun trimBrowserFallbackBlocks(
             continue
         }
 
-        when (
-            classifyArticleChromeBlock(
-                text = normalized,
-                blockType = ReaderBlockType.Paragraph,
-                bodyStarted = bodyStarted,
-                source = ArticleChromeSource.ACCESSIBILITY,
-                sourceLabel = sourceLabel
-            ).type
-        ) {
-            ArticleChromeDecisionType.STOP_TERMINAL_TAIL -> break
+        val decision = classifyArticleChromeBlock(
+            text = normalized,
+            blockType = ReaderBlockType.Paragraph,
+            bodyStarted = bodyStarted,
+            source = ArticleChromeSource.ACCESSIBILITY,
+            sourceLabel = sourceLabel
+        )
+        when (decision.type) {
+            ArticleChromeDecisionType.STOP_TERMINAL_TAIL -> {
+                // Newsletter/series cards and stray footer menus also appear
+                // MID-article in captures. If substantial prose still follows,
+                // drop the card and keep reading instead of cutting the article.
+                if (
+                    decision.reason in ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS &&
+                    hasSubstantialBodyAhead(afterStart, index + 1)
+                ) {
+                    continue
+                }
+                break
+            }
             ArticleChromeDecisionType.SKIP_INLINE_CHROME,
             ArticleChromeDecisionType.DROP_UNSAFE_JUNK -> continue
             ArticleChromeDecisionType.KEEP_ARTICLE -> Unit
         }
 
+        // A caption travels as its own block right before a standalone credit line
+        // ("President Biden at the White House on Tuesday." + "Doug Mills/The New
+        // York Times"). Quoted or attributed sentences are body prose and exempt.
+        val nextRawBlock = afterStart.getOrNull(index + 1)
+        if (
+            trimmed.isNotEmpty() &&
+            nextRawBlock != null &&
+            isStandalonePhotoCreditLine(nextRawBlock) &&
+            looksLikeCaptionBeforeCreditLine(normalized)
+        ) {
+            continue
+        }
+
+        // Accessibility captures repeat paragraphs two ways: verbatim (once with
+        // widget fragments, once clean) and as auto-scroll overlap, where one copy
+        // is a truncated prefix/suffix of the other. Exact keys catch the former;
+        // for the latter, long-key containment keeps whichever copy is LONGER, so
+        // content is never lost (a short pull quote can only be replaced by the
+        // fuller paragraph that contains it, never the reverse).
+        val blockKey = normalizeAccessibilityToken(normalized)
+        if (blockKey.length >= DUPLICATE_BROWSER_FALLBACK_KEY_MIN_LENGTH) {
+            if (!seenBlockKeys.add(blockKey)) {
+                continue
+            }
+            if (blockKey.length >= OVERLAP_DEDUPE_MIN_KEY_LENGTH) {
+                val overlapIndex = trimmedKeys.indexOfFirst { existingKey ->
+                    existingKey.length >= OVERLAP_DEDUPE_MIN_KEY_LENGTH &&
+                        (existingKey.contains(blockKey) || blockKey.contains(existingKey))
+                }
+                if (overlapIndex >= 0) {
+                    if (normalized.length > trimmed[overlapIndex].length) {
+                        trimmed[overlapIndex] = normalized
+                        trimmedKeys[overlapIndex] = blockKey
+                    }
+                    continue
+                }
+            }
+        }
+
+        trimmedKeys += blockKey
         trimmed += normalized
         val trimmedIndex = trimmed.lastIndex
         if (
@@ -1189,6 +1266,63 @@ internal fun trimBrowserFallbackBlocks(
     }
 
     return trimmed
+}
+
+private const val DUPLICATE_BROWSER_FALLBACK_KEY_MIN_LENGTH = 48
+private const val OVERLAP_DEDUPE_MIN_KEY_LENGTH = 120
+private const val STRONG_BROWSER_CAPTURE_MIN_CHARS = 1_500
+private const val STRONG_BROWSER_CAPTURE_MIN_BODY_BLOCKS = 4
+
+internal fun isThinBrowserCapture(
+    browserUrl: String?,
+    blocks: List<String>,
+    capturedText: String
+): Boolean {
+    if (browserUrl == null) {
+        return false
+    }
+    val bodyLikeBlocks = blocks.count { it.length >= 100 }
+    return capturedText.length < STRONG_BROWSER_CAPTURE_MIN_CHARS ||
+        bodyLikeBlocks < STRONG_BROWSER_CAPTURE_MIN_BODY_BLOCKS
+}
+
+private fun looksLikeCaptionBeforeCreditLine(normalized: String): Boolean {
+    if (normalized.length !in 12..280) {
+        return false
+    }
+    // Quotes and attribution verbs mark body prose, which can legitimately sit
+    // directly above a credit line when an image has no caption of its own.
+    if (
+        normalized.contains('"') || normalized.contains('“') || normalized.contains('”') ||
+        normalized.contains(" said") || normalized.contains(" says")
+    ) {
+        return false
+    }
+    return true
+}
+
+private fun hasSubstantialBodyAhead(blocks: List<String>, fromIndex: Int): Boolean {
+    var bodyLikeBlocks = 0
+    var inspected = 0
+    for (i in fromIndex until blocks.size) {
+        if (inspected >= 12) {
+            break
+        }
+        inspected++
+        val normalized = blocks[i].replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
+        if (normalized.length < 100) {
+            continue
+        }
+        val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
+            normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
+        if (endsLikeSentence) {
+            bodyLikeBlocks++
+            if (bodyLikeBlocks >= 2) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 private fun findBrowserFallbackStartIndex(blocks: List<String>): Int {
@@ -1372,46 +1506,7 @@ private fun looksLikeBrowserFallbackSkippableChromeBlock(text: String): Boolean 
 }
 
 private fun looksLikeSubstackBrowserChromeBlock(text: String): Boolean {
-    val normalized = text.replace(Regex("\\s+"), " ").trim()
-    if (normalized.isBlank() || normalized.length > 520) {
-        return false
-    }
-
-    val lower = normalized.lowercase(Locale.US)
-    if (lower == "ready for more?" || lower == "tabs" || lower == "top" || lower == "latest") {
-        return true
-    }
-
-    val avatarMentions = Regex("""(?:'|â€™|’)?s avatar\b|\bavatar\b""", RegexOption.IGNORE_CASE)
-        .findAll(normalized)
-        .count()
-    if (avatarMentions >= 2) {
-        return true
-    }
-
-    val recommendationTokens = listOf(
-        " ready for more",
-        " tabs ",
-        " top ",
-        " latest ",
-        " substack ",
-        " start your substack"
-    )
-    if (avatarMentions >= 1 && recommendationTokens.count { lower.contains(it) } >= 1) {
-        return true
-    }
-
-    val authorCardPattern = Regex(
-        """^by\s+[A-Z][\p{L}'â€™’.-]+(?:\s+[A-Z][\p{L}'â€™’.-]+){0,3}\b"""
-    )
-    val normalizedAuthorCard = normalized.replaceFirstChar { it.lowercase(Locale.US) }
-    return authorCardPattern.containsMatchIn(normalizedAuthorCard) &&
-        (
-            lower.contains("all the rest is commentary") ||
-                lower.contains("substack") ||
-                lower.contains("avatar") ||
-                lower.contains("p(a|b)")
-            )
+    return looksLikeSubstackProfileOrRecommendationChrome(text)
 }
 
 private fun looksLikeBrowserFallbackBoundaryBlock(text: String): Boolean {
@@ -1887,13 +1982,26 @@ internal fun looksLikeNoisyAccessibilityBlock(block: AccessibilityTextBlock): Bo
     val lower = text.lowercase(Locale.US)
     val wordCount = text.split(' ').count { it.isNotBlank() }
 
+    // Image nodes expose their alt text as the block text; alt descriptions are
+    // never article body and read as long spurious "descriptions".
+    if (block.className.lowercase(Locale.US).contains("image")) {
+        return true
+    }
+
+    // Single words match only as the entire block: "Like most economists, she…"
+    // and "Save for the tariff question, talks went smoothly." are prose.
+    val exactOnlyLabels = setOf("save", "like", "repost", "subscribe", "advertisement")
+    if (lower in exactOnlyLabels) {
+        return true
+    }
+
     val badPatterns = listOf(
         "sign in", "log in", "sign up", "privacy policy", "cookie policy", "terms of service",
         "skip to content", "open menu", "close menu", "table of contents", "see all comments",
-        "show more replies", "share this", "subscribe", "follow us", "advertisement",
-        "open in app", "download app", "view all", "copy link", "save", "like", "repost"
+        "show more replies", "share this", "follow us",
+        "open in app", "download app", "view all", "copy link"
     )
-    if (badPatterns.any { lower == it || lower.startsWith("$it ") }) {
+    if (badPatterns.any { lower == it || (text.length <= 64 && lower.startsWith("$it ")) }) {
         return true
     }
     if (looksLikeAccessibilityUiJunkText(text)) {
@@ -2229,10 +2337,14 @@ private fun isEconomistAccessibilitySource(sourceLabel: String?): Boolean {
 internal fun normalizeAccessibilityToken(text: String): String {
     return text
         .lowercase(Locale.US)
-        .replace(Regex("""\s+"""), " ")
-        .replace(Regex("""[^a-z0-9 ]"""), "")
+        .replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")
+        .replace(ACCESSIBILITY_NON_ALNUM_SPACE_REGEX, "")
         .trim()
 }
+
+// Compiled once: these run per captured block during capture and trimming.
+private val ACCESSIBILITY_WHITESPACE_RUN_REGEX = Regex("""\s+""")
+private val ACCESSIBILITY_NON_ALNUM_SPACE_REGEX = Regex("""[^a-z0-9 ]""")
 
 private fun looksLikeCapturedTitle(text: String): Boolean {
     if (text.length !in 6..140) {
