@@ -370,105 +370,103 @@ class ReaderStorageRepository(
 
     private fun loadHistory(): List<HistoryEntry> {
         val raw = historyPrefs.getString("items", null) ?: return emptyList()
-        return runCatching {
-            val parsed = buildList {
-                val array = JSONArray(raw)
-                for (index in 0 until array.length()) {
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        // Parse per entry so one corrupt record does not wipe the whole list
+        // (the next persist would overwrite the surviving good data).
+        val parsed = buildList {
+            for (index in 0 until array.length()) {
+                runCatching {
                     val item = array.getJSONObject(index)
-                    add(
-                        HistoryEntry(
-                            title = item.getString("title"),
-                            summary = item.optString("summary").ifBlank {
-                                fallbackHistorySummary(
-                                    title = item.getString("title"),
-                                    sourceLabel = item.getString("sourceLabel")
-                                )
-                            },
-                            kind = item.optString("kind")
-                                .takeIf { it.isNotBlank() }
-                                ?.let { DocumentKind.valueOf(it) }
-                                ?: inferDocumentKind(item.getString("sourceLabel")),
-                            sourceLabel = item.getString("sourceLabel"),
-                            openedAt = item.getLong("openedAt")
-                        )
+                    HistoryEntry(
+                        title = item.getString("title"),
+                        summary = item.optString("summary").ifBlank {
+                            fallbackHistorySummary(
+                                title = item.getString("title"),
+                                sourceLabel = item.getString("sourceLabel")
+                            )
+                        },
+                        kind = parseDocumentKind(item.optString("kind"))
+                            ?: inferDocumentKind(item.getString("sourceLabel")),
+                        sourceLabel = item.getString("sourceLabel"),
+                        openedAt = item.getLong("openedAt")
                     )
-                }
+                }.getOrNull()?.let(::add)
             }
-            dedupeHistory(parsed)
-        }.getOrDefault(emptyList())
+        }
+        return dedupeHistory(parsed)
+    }
+
+    private fun parseDocumentKind(rawKind: String?): DocumentKind? {
+        if (rawKind.isNullOrBlank()) {
+            return null
+        }
+        return DocumentKind.entries.firstOrNull { it.name == rawKind }
     }
 
     private fun loadBookmarks(): List<BookmarkEntry> {
         val raw = bookmarkPrefs.getString("items", null) ?: return emptyList()
-        return runCatching {
-            val cache = mutableMapOf<String, ReaderDocument?>()
-            val parsed = buildList {
-                val array = JSONArray(raw)
-                for (index in 0 until array.length()) {
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val cache = mutableMapOf<String, ReaderDocument?>()
+        val parsed = buildList {
+            for (index in 0 until array.length()) {
+                runCatching {
                     val item = array.getJSONObject(index)
-                    add(
-                        BookmarkEntry(
-                            documentTitle = item.optString("documentTitle").ifBlank {
-                                application.getString(R.string.saved_document_fallback)
-                            },
-                            sourceLabel = item.getString("sourceLabel"),
-                            blockIndex = item.optInt("blockIndex", 0).coerceAtLeast(0),
-                            charOffset = item.optInt("charOffset", 0).coerceAtLeast(0),
-                            label = item.optString("label", "").trim().takeIf { it.isNotBlank() },
-                            sectionHeading = item.optString("sectionHeading", "").trim().takeIf { it.isNotBlank() },
-                            snippet = item.optString("snippet").ifBlank {
-                                application.getString(R.string.saved_location_fallback)
-                            },
-                            createdAt = item.getLong("createdAt")
-                        )
+                    BookmarkEntry(
+                        documentTitle = item.optString("documentTitle").ifBlank {
+                            application.getString(R.string.saved_document_fallback)
+                        },
+                        sourceLabel = item.getString("sourceLabel"),
+                        blockIndex = item.optInt("blockIndex", 0).coerceAtLeast(0),
+                        charOffset = item.optInt("charOffset", 0).coerceAtLeast(0),
+                        label = item.optString("label", "").trim().takeIf { it.isNotBlank() },
+                        sectionHeading = item.optString("sectionHeading", "").trim().takeIf { it.isNotBlank() },
+                        snippet = item.optString("snippet").ifBlank {
+                            application.getString(R.string.saved_location_fallback)
+                        },
+                        createdAt = item.getLong("createdAt")
                     )
-                }
+                }.getOrNull()?.let(::add)
             }
-            val enriched = parsed.map { bookmark ->
-                if (!bookmark.sectionHeading.isNullOrBlank()) {
-                    bookmark
-                } else {
-                    val document = cache.getOrPut(bookmark.sourceLabel) { loadCachedDocument(bookmark.sourceLabel) }
-                    bookmark.copy(sectionHeading = resolveBookmarkSectionHeading(document, bookmark.blockIndex))
-                }
+        }
+        val enriched = parsed.map { bookmark ->
+            if (!bookmark.sectionHeading.isNullOrBlank()) {
+                bookmark
+            } else {
+                val document = cache.getOrPut(bookmark.sourceLabel) { loadCachedDocument(bookmark.sourceLabel) }
+                bookmark.copy(sectionHeading = resolveBookmarkSectionHeading(document, bookmark.blockIndex))
             }
-            if (enriched != parsed) {
-                persistBookmarks(enriched)
-            }
-            enriched
-        }.getOrDefault(emptyList())
+        }
+        if (enriched != parsed) {
+            persistBookmarks(enriched)
+        }
+        return enriched
     }
 
     private fun loadReadingList(): List<ReadingListEntry> {
         val raw = readingListPrefs.getString("items", null) ?: return emptyList()
-        return runCatching {
-            dedupeReadingList(
-                buildList {
-                    val array = JSONArray(raw)
-                    for (index in 0 until array.length()) {
-                        val item = array.getJSONObject(index)
-                        add(
-                            ReadingListEntry(
+        val array = runCatching { JSONArray(raw) }.getOrNull() ?: return emptyList()
+        val parsed = buildList {
+            for (index in 0 until array.length()) {
+                runCatching {
+                    val item = array.getJSONObject(index)
+                    ReadingListEntry(
+                        title = item.getString("title"),
+                        summary = item.optString("summary").ifBlank {
+                            fallbackHistorySummary(
                                 title = item.getString("title"),
-                                summary = item.optString("summary").ifBlank {
-                                    fallbackHistorySummary(
-                                        title = item.getString("title"),
-                                        sourceLabel = item.getString("sourceLabel")
-                                    )
-                                },
-                                kind = item.optString("kind")
-                                    .takeIf { it.isNotBlank() }
-                                    ?.let { DocumentKind.valueOf(it) }
-                                    ?: inferDocumentKind(item.getString("sourceLabel")),
-                                sourceLabel = item.getString("sourceLabel"),
-                                addedAt = item.optLong("addedAt", System.currentTimeMillis()),
-                                isDone = item.optBoolean("isDone", false)
+                                sourceLabel = item.getString("sourceLabel")
                             )
-                        )
-                    }
-                }
-            )
-        }.getOrDefault(emptyList())
+                        },
+                        kind = parseDocumentKind(item.optString("kind"))
+                            ?: inferDocumentKind(item.getString("sourceLabel")),
+                        sourceLabel = item.getString("sourceLabel"),
+                        addedAt = item.optLong("addedAt", System.currentTimeMillis()),
+                        isDone = item.optBoolean("isDone", false)
+                    )
+                }.getOrNull()?.let(::add)
+            }
+        }
+        return dedupeReadingList(parsed)
     }
 
     private fun persistHistory(items: List<HistoryEntry>) {

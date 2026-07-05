@@ -293,8 +293,8 @@ class ReaderPlaybackTest {
 
         val segments = buildSpeechSegments(blocks)
 
-        assertTrue(segments.size >= 3)
-        assertTrue(segments.all { it.text.length <= 140 })
+        assertTrue(segments.size >= 2)
+        assertTrue(segments.all { it.text.length <= 300 })
         assertTrue(segments.all { !it.text.first().isWhitespace() && !it.text.last().isWhitespace() })
         segments.forEach { segment ->
             assertEquals(paragraph.substring(segment.startOffset, segment.endOffset), segment.text)

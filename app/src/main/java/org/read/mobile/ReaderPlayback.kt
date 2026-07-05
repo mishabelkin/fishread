@@ -28,7 +28,12 @@ data class SpeechSegment(
 )
 
 private const val ESTIMATED_TTS_WORDS_PER_MINUTE_AT_1X = 170f
-private const val MAX_SPEECH_SEGMENT_CHARS = 140
+
+private val WORD_UNIT_REGEX = Regex("""\b[\p{L}\p{N}][\p{L}\p{N}'’\-]*\b""")
+// One utterance per sentence wherever possible: splitting mid-sentence makes the
+// engine apply end-of-phrase intonation and a pause at commas ("strange pauses").
+// 300 chars covers nearly all news prose; only genuinely long sentences clause-split.
+private const val MAX_SPEECH_SEGMENT_CHARS = 300
 
 object ReaderPlaybackStore {
     private val lock = Any()
@@ -224,6 +229,12 @@ object ReaderPlaybackStore {
         }
     }
 
+    fun playbackTextForSegment(index: Int): String? {
+        synchronized(lock) {
+            return segments.getOrNull(index)?.text?.takeIf { it.isNotBlank() }
+        }
+    }
+
     fun indexForBlock(blockIndex: Int): Int {
         synchronized(lock) {
             return segments.indexOfFirst { it.blockIndex >= blockIndex }
@@ -403,7 +414,9 @@ object ReaderPlaybackStore {
     }
 
     private fun segmentWordUnits(segment: SpeechSegment): Int {
-        return Regex("""\b[\p{L}\p{N}][\p{L}\p{N}'’\-]*\b""")
+        // Called for every segment on document load; the pattern must not be
+        // recompiled per call (a long PDF yields 1000+ segments).
+        return WORD_UNIT_REGEX
             .findAll(segment.text)
             .count()
             .coerceAtLeast(1)

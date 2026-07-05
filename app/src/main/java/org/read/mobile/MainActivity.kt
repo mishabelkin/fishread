@@ -2,9 +2,11 @@
 
 package org.read.mobile
 
+import android.Manifest
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.view.Gravity
 import android.view.View
@@ -172,6 +174,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import org.read.mobile.ui.theme.NightSlate
 import org.read.mobile.ui.theme.Sand
 import java.util.Locale
@@ -181,11 +184,15 @@ import org.read.mobile.ui.theme.LocalPdfReaderTheme
 class MainActivity : ComponentActivity() {
     private val viewModel: PdfReaderViewModel by viewModels()
 
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
         PDFBoxResourceLoader.init(applicationContext)
         enableEdgeToEdge()
+        requestNotificationPermissionIfNeeded()
         val darkMode =
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         window.statusBarColor = if (darkMode) NightSlate.toArgb() else Sand.toArgb()
@@ -205,6 +212,17 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingIntent(intent)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return
+        }
+        val granted = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
@@ -233,16 +251,22 @@ class MainActivity : ComponentActivity() {
             }
 
             Intent.ACTION_SEND -> {
-                extractSharedText(intent)?.let(viewModel::handleSharedText)
-                extractStreamUri(intent)?.let { uri ->
-                    viewModel.openUri(contentResolver, uri)
+                // Shares often carry both a stream and text/subject (Gmail, Drive).
+                // Opening both races two document loads; the stream is the real payload.
+                val streamUri = extractStreamUri(intent)
+                if (streamUri != null) {
+                    viewModel.openUri(contentResolver, streamUri)
+                } else {
+                    extractSharedText(intent)?.let(viewModel::handleSharedText)
                 }
             }
 
             Intent.ACTION_SEND_MULTIPLE -> {
-                extractSharedText(intent)?.let(viewModel::handleSharedText)
-                extractStreamUris(intent).firstOrNull()?.let { uri ->
-                    viewModel.openUri(contentResolver, uri)
+                val streamUri = extractStreamUris(intent).firstOrNull()
+                if (streamUri != null) {
+                    viewModel.openUri(contentResolver, streamUri)
+                } else {
+                    extractSharedText(intent)?.let(viewModel::handleSharedText)
                 }
             }
 
@@ -306,6 +330,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var currentScreen by rememberSaveable { mutableStateOf(if (uiState.document != null) "document" else "history") }
+    var autoOpenedDocumentSourceLabel by rememberSaveable { mutableStateOf<String?>(null) }
     var historyKindFilter by rememberSaveable { mutableStateOf(DocumentKind.PDF.name) }
     val showDocument = currentScreen == "document"
     val showSkim = currentScreen == "skim"
@@ -461,13 +486,22 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
     LaunchedEffect(uiState.document?.sourceLabel) {
         uiState.document?.let { document ->
-            ttsController.loadDocument(document.sourceLabel, document.title, document.displayBlocks)
-            currentScreen = "document"
-            textSelectionMode = false
-            autoFollowActive = true
-            autoFollowPausedByDrag = false
-            lastAutoFollowHandledAbsoluteIndex = -1
-            activeReadingLineMetrics = null
+            // Segment building is O(document); off the main thread so the reader's
+            // first frame is not blocked. The store synchronizes its own state.
+            withContext(Dispatchers.Default) {
+                ttsController.loadDocument(document.sourceLabel, document.title, document.displayBlocks)
+            }
+            // This effect also restarts on activity recreation; only steal the screen
+            // when a different document was actually loaded.
+            if (autoOpenedDocumentSourceLabel != document.sourceLabel) {
+                autoOpenedDocumentSourceLabel = document.sourceLabel
+                currentScreen = "document"
+                textSelectionMode = false
+                autoFollowActive = true
+                autoFollowPausedByDrag = false
+                lastAutoFollowHandledAbsoluteIndex = -1
+                activeReadingLineMetrics = null
+            }
         }
     }
 
@@ -6484,6 +6518,9 @@ private class PdfTtsController(context: android.content.Context) {
 
         currentDocumentId = documentId
         ReaderPlaybackStore.loadDocument(documentId, title, blocks)
+        // Opening a document is the strongest signal that play is imminent: bind the
+        // TTS engine now so the play tap does not pay the cold-start.
+        ReaderPlaybackService.warmUp(appContext)
     }
 
     private fun ensureLoadedDocument(document: ReaderDocument) {

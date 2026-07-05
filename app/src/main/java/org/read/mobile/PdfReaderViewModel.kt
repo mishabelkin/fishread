@@ -34,17 +34,30 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
     val uiState: StateFlow<PdfReaderUiState> = _uiState
 
     init {
-        val initialState = repository.loadInitialState()
-        _uiState.update {
-            it.copy(
-                history = initialState.history,
-                bookmarks = initialState.bookmarks,
-                readingList = initialState.readingList,
-                document = initialState.restoredDocument,
-                urlInput = ""
-            )
+        // Startup restore parses the cached document JSON — off the main thread so
+        // the first frame is not blocked behind disk I/O.
+        viewModelScope.launch {
+            val initialState = withContext(Dispatchers.IO) { repository.loadInitialState() }
+            _uiState.update {
+                it.copy(
+                    history = initialState.history,
+                    bookmarks = initialState.bookmarks,
+                    readingList = initialState.readingList,
+                    document = initialState.restoredDocument,
+                    urlInput = ""
+                )
+            }
+            initialState.restoredDocument?.let(::maybeStartBackgroundCleanup)
         }
-        initialState.restoredDocument?.let(::maybeStartBackgroundCleanup)
+    }
+
+    // History/last-opened writes belong on IO and outside _uiState.update: a state
+    // update lambda can re-execute under contention, which would repeat disk writes.
+    private suspend fun persistOpenedDocument(document: ReaderDocument): List<HistoryEntry> {
+        return withContext(Dispatchers.IO) {
+            repository.rememberLastOpened(document)
+            repository.saveHistoryForDocument(document)
+        }
     }
 
     fun setUrl(url: String) {
@@ -289,8 +302,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 withContext(Dispatchers.IO) {
                     repository.saveDocumentCache(finalDocument)
+                    repository.rememberLastOpened(finalDocument)
                 }
-                repository.rememberLastOpened(finalDocument)
                 progressJob.cancel()
                 SummaryDiagnosticsStore.clear()
                 _uiState.update { state ->
@@ -389,22 +402,30 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
 
         requestOpenReaderScreen()
         viewModelScope.launch {
+            var cachedRemoteDocument: ReaderDocument? = null
             runCatching {
-                repository.loadPreferredCachedDocumentForRemoteOpen(normalized)?.let { cachedDocument ->
-                    repository.rememberLastOpened(cachedDocument)
+                cachedRemoteDocument = withContext(Dispatchers.IO) {
+                    repository.loadPreferredCachedDocumentForRemoteOpen(normalized)
+                }
+                // A truncated cached copy (first-screen capture stub) must not
+                // short-circuit the open: re-extract instead, and keep the stub
+                // only for the offline failure path below.
+                val freshCachedDocument = cachedRemoteDocument
+                if (freshCachedDocument != null && !isLikelyTruncatedWebDocument(freshCachedDocument)) {
+                    val history = persistOpenedDocument(freshCachedDocument)
                     _uiState.update {
                         it.copy(
                             urlInput = normalized,
                             isLoading = false,
                             loadingMessage = "",
-                            document = cachedDocument,
+                            document = freshCachedDocument,
                             pendingBookmark = null,
                             errorMessage = null,
                             snackbarMessage = app.getString(R.string.message_opened_cached_paper),
-                            history = repository.saveHistoryForDocument(cachedDocument)
+                            history = history
                         )
                     }
-                    maybeStartBackgroundCleanup(cachedDocument)
+                    maybeStartBackgroundCleanup(freshCachedDocument)
                     return@runCatching
                 }
 
@@ -437,7 +458,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                     withContext(Dispatchers.IO) {
                         repository.saveDocumentCache(fallbackDocument)
                     }
-                    repository.rememberLastOpened(fallbackDocument)
+                    val history = persistOpenedDocument(fallbackDocument)
                     _uiState.update {
                         it.copy(
                             urlInput = normalized,
@@ -446,7 +467,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                             document = fallbackDocument,
                             errorMessage = null,
                             snackbarMessage = app.getString(R.string.message_opened_browser_snapshot_fallback),
-                            history = repository.saveHistoryForDocument(fallbackDocument)
+                            history = history
                         )
                     }
                     maybeStartBackgroundCleanup(fallbackDocument)
@@ -455,7 +476,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 withContext(Dispatchers.IO) {
                     repository.saveDocumentCache(document)
                 }
-                repository.rememberLastOpened(document)
+                val history = persistOpenedDocument(document)
 
                 _uiState.update {
                     it.copy(
@@ -464,7 +485,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         document = document,
                         errorMessage = null,
                         snackbarMessage = app.getString(R.string.message_document_converted_on_device),
-                        history = repository.saveHistoryForDocument(document)
+                        history = history
                     )
                 }
                 maybeStartBackgroundCleanup(document)
@@ -487,7 +508,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         withContext(Dispatchers.IO) {
                             repository.saveDocumentCache(fallbackDocument)
                         }
-                        repository.rememberLastOpened(fallbackDocument)
+                        val history = persistOpenedDocument(fallbackDocument)
 
                         _uiState.update {
                             it.copy(
@@ -497,7 +518,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                                 document = fallbackDocument,
                                 errorMessage = null,
                                 snackbarMessage = app.getString(R.string.message_opened_browser_snapshot_fallback),
-                                history = repository.saveHistoryForDocument(fallbackDocument)
+                                history = history
                             )
                         }
                         maybeStartBackgroundCleanup(fallbackDocument)
@@ -520,13 +541,32 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 } else {
                     Log.e(OPEN_URL_LOG_TAG, "Remote open failed for $normalized with no browser fallback", error)
-                    _uiState.update {
-                        it.copy(
-                            isLoading = false,
-                            loadingMessage = "",
-                            errorMessage = error.message ?: app.getString(R.string.error_unable_to_open_url),
-                            snackbarMessage = error.message ?: app.getString(R.string.error_unable_to_open_url)
-                        )
+                    // Offline / hard-failure last resort: a truncated cached copy
+                    // is still better than an error screen.
+                    val staleCachedDocument = cachedRemoteDocument
+                    if (staleCachedDocument != null) {
+                        val history = persistOpenedDocument(staleCachedDocument)
+                        _uiState.update {
+                            it.copy(
+                                urlInput = normalized,
+                                isLoading = false,
+                                loadingMessage = "",
+                                document = staleCachedDocument,
+                                errorMessage = null,
+                                snackbarMessage = app.getString(R.string.message_opened_cached_paper),
+                                history = history
+                            )
+                        }
+                        maybeStartBackgroundCleanup(staleCachedDocument)
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isLoading = false,
+                                loadingMessage = "",
+                                errorMessage = error.message ?: app.getString(R.string.error_unable_to_open_url),
+                                snackbarMessage = error.message ?: app.getString(R.string.error_unable_to_open_url)
+                            )
+                        }
                     }
                 }
             }
@@ -542,20 +582,23 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         contentResolver.takePersistableUriPermission(uri, IntentFlags.readOnly)
                     }
                 }
-                repository.loadUsableCachedDocumentForSource(uri.toString())?.let { cachedDocument ->
-                    repository.rememberLastOpened(cachedDocument)
+                val cachedUriDocument = withContext(Dispatchers.IO) {
+                    repository.loadUsableCachedDocumentForSource(uri.toString())
+                }
+                if (cachedUriDocument != null) {
+                    val history = persistOpenedDocument(cachedUriDocument)
                     _uiState.update {
                         it.copy(
                             isLoading = false,
                             loadingMessage = "",
-                            document = cachedDocument,
+                            document = cachedUriDocument,
                             pendingBookmark = null,
                             errorMessage = null,
                             snackbarMessage = app.getString(R.string.message_opened_cached_paper),
-                            history = repository.saveHistoryForDocument(cachedDocument)
+                            history = history
                         )
                     }
-                    maybeStartBackgroundCleanup(cachedDocument)
+                    maybeStartBackgroundCleanup(cachedUriDocument)
                     return@runCatching
                 }
 
@@ -574,7 +617,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 withContext(Dispatchers.IO) {
                     repository.saveDocumentCache(document)
                 }
-                repository.rememberLastOpened(document)
+                val history = persistOpenedDocument(document)
 
                 _uiState.update {
                     it.copy(
@@ -583,7 +626,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         document = document,
                         errorMessage = null,
                         snackbarMessage = app.getString(R.string.message_local_pdf_converted_on_device),
-                        history = repository.saveHistoryForDocument(document)
+                        history = history
                     )
                 }
                 maybeStartBackgroundCleanup(document)
@@ -639,7 +682,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 withContext(Dispatchers.IO) {
                     repository.saveDocumentCache(document)
                 }
-                repository.rememberLastOpened(document)
+                val history = persistOpenedDocument(document)
 
                 _uiState.update {
                     it.copy(
@@ -648,7 +691,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         document = document,
                         errorMessage = null,
                         snackbarMessage = app.getString(R.string.message_captured_text_opened),
-                        history = repository.saveHistoryForDocument(document)
+                        history = history
                     )
                 }
                 maybeStartBackgroundCleanup(document)
@@ -671,22 +714,35 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         pendingBookmark: BookmarkEntry?,
         cachedMessage: String
     ) {
-        repository.loadUsableCachedDocumentForSource(sourceLabel)?.let { cachedDocument ->
-            repository.rememberLastOpened(cachedDocument)
-            requestOpenReaderScreen()
-            _uiState.update {
-                it.copy(
-                    document = cachedDocument,
-                    pendingBookmark = pendingBookmark,
-                    errorMessage = null,
-                    snackbarMessage = cachedMessage,
-                    history = repository.saveHistoryForDocument(cachedDocument)
-                )
+        viewModelScope.launch {
+            val cachedDocument = withContext(Dispatchers.IO) {
+                repository.loadUsableCachedDocumentForSource(sourceLabel)
             }
-            maybeStartBackgroundCleanup(cachedDocument)
-            return
+            val reFetchable = sourceLabel.startsWith("http://") || sourceLabel.startsWith("https://")
+            if (cachedDocument != null && !(reFetchable && isLikelyTruncatedWebDocument(cachedDocument))) {
+                val history = persistOpenedDocument(cachedDocument)
+                requestOpenReaderScreen()
+                _uiState.update {
+                    it.copy(
+                        document = cachedDocument,
+                        pendingBookmark = pendingBookmark,
+                        errorMessage = null,
+                        snackbarMessage = cachedMessage,
+                        history = history
+                    )
+                }
+                maybeStartBackgroundCleanup(cachedDocument)
+                return@launch
+            }
+            openUncachedSourceLabel(contentResolver, sourceLabel, pendingBookmark)
         }
+    }
 
+    private fun openUncachedSourceLabel(
+        contentResolver: ContentResolver,
+        sourceLabel: String,
+        pendingBookmark: BookmarkEntry?
+    ) {
         _uiState.update { it.copy(pendingBookmark = pendingBookmark) }
         if (sourceLabel.startsWith("http://") || sourceLabel.startsWith("https://")) {
             openUrl(sourceLabel)
@@ -723,8 +779,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
 
             withContext(Dispatchers.IO) {
                 repository.saveDocumentCache(cleanedDocument)
+                repository.rememberLastOpened(cleanedDocument)
             }
-            repository.rememberLastOpened(cleanedDocument)
 
             _uiState.update { state ->
                 if (state.document?.sourceLabel == document.sourceLabel) {

@@ -113,6 +113,10 @@ class ReaderPlaybackService : MediaSessionService() {
     private var rangeUpdatePosted = false
     private var pendingPlayAfterInit = false
     private var hasRetriedSpeechStart = false
+    private var hasSoftRetriedSpeechStart = false
+    private var engineFreshlyInitialized = false
+    private var utteranceSerial = 0L
+    private val speechQueue = ArrayDeque<QueuedUtterance>()
     private var loadedDocumentId: String? = null
     private var speechStartWatchdogUtteranceId: String? = null
     private var latestPlaybackState: PlaybackUiState = ReaderPlaybackStore.uiState.value
@@ -144,7 +148,11 @@ class ReaderPlaybackService : MediaSessionService() {
     }
     private val speechStartWatchdogRunnable = Runnable {
         val expectedUtteranceId = speechStartWatchdogUtteranceId ?: return@Runnable
-        if (!isActivePlaybackUtteranceForHeuristics(expectedUtteranceId, currentUtteranceId)) {
+        val matchesActiveUtterance =
+            isActivePlaybackUtteranceForHeuristics(expectedUtteranceId, currentUtteranceId)
+        val matchesQueuedHead = currentUtteranceId == null &&
+            speechQueue.firstOrNull()?.utteranceId == expectedUtteranceId
+        if (!matchesActiveUtterance && !matchesQueuedHead) {
             return@Runnable
         }
 
@@ -186,6 +194,7 @@ class ReaderPlaybackService : MediaSessionService() {
                         cancelSpeechStartWatchdog()
                         currentUtteranceId?.let { canceledUtteranceId = it }
                         tts?.stop()
+                        speechQueue.clear()
                         clearPendingRangeUpdate()
                         currentUtteranceId = null
                         currentUtterancePlaybackPlan = null
@@ -376,7 +385,13 @@ class ReaderPlaybackService : MediaSessionService() {
                 val voiceName = intent.getStringExtra(EXTRA_VOICE_NAME)?.takeIf { it.isNotBlank() }
                 speechSettingsRepository.saveSelectedVoiceName(voiceName)
                 applyPreferredVoice(tts, preferredVoiceName = voiceName)
+                if (player?.isPlaying == true) {
+                    currentUtteranceId?.let { canceledUtteranceId = it }
+                    tts?.stop()
+                    playCurrentSegment()
+                }
             }
+            ACTION_WARM_UP -> Unit
             ACTION_SEEK_TO_FRACTION -> {
                 val fraction = intent.getFloatExtra(EXTRA_PROGRESS_FRACTION, ReaderPlaybackStore.progressFraction())
                 ReaderPlaybackStore.seekToProgressFraction(fraction)
@@ -406,6 +421,7 @@ class ReaderPlaybackService : MediaSessionService() {
         cancelDelayedNotReadyStatus()
         cancelSpeechStartWatchdog()
         serviceScope.cancel()
+        speechQueue.clear()
         tts?.stop()
         clearPendingRangeUpdate()
         tts?.shutdown()
@@ -454,11 +470,20 @@ class ReaderPlaybackService : MediaSessionService() {
                 engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         mainHandler.post {
+                            if (
+                                utteranceId != null &&
+                                utteranceId != currentUtteranceId &&
+                                speechQueue.firstOrNull()?.utteranceId == utteranceId
+                            ) {
+                                promoteQueuedUtterance()
+                            }
                             if (!isActivePlaybackUtteranceForHeuristics(utteranceId, currentUtteranceId)) {
                                 return@post
                             }
                             cancelSpeechStartWatchdog()
                             hasRetriedSpeechStart = false
+                            hasSoftRetriedSpeechStart = false
+                            engineFreshlyInitialized = false
                             ReaderPlaybackStore.setSpeaking(true)
                         }
                     }
@@ -504,6 +529,15 @@ class ReaderPlaybackService : MediaSessionService() {
                                 return@post
                             }
 
+                            val queuedNext = speechQueue.firstOrNull()
+                            if (queuedNext != null) {
+                                // The next segment is already synthesizing in the engine
+                                // queue; its onStart promotes it. Arming the watchdog here
+                                // covers a queued utterance that never begins.
+                                scheduleSpeechStartWatchdog(queuedNext.utteranceId)
+                                return@post
+                            }
+
                             if (ReaderPlaybackStore.advanceToNextSegment()) {
                                 updateNotification()
                                 playCurrentSegment()
@@ -534,6 +568,9 @@ class ReaderPlaybackService : MediaSessionService() {
 
                 ReaderPlaybackStore.markReady(true)
                 cancelDelayedNotReadyStatus()
+                // The first utterance after an engine bind is the slowest (voice data
+                // loads lazily); the watchdog uses a longer grace period for it.
+                engineFreshlyInitialized = true
                 if (pendingPlayAfterInit) {
                     pendingPlayAfterInit = false
                     handlePlayRequest(resetSpeechStartupRetry = false)
@@ -543,6 +580,9 @@ class ReaderPlaybackService : MediaSessionService() {
     }
 
     private fun handlePlayRequest(resetSpeechStartupRetry: Boolean = true) {
+        // The play request arrives via startForegroundService(), so startForeground()
+        // must run before any early return or the system kills the app on API 31+.
+        ensureForegroundNotification()
         if (resetSpeechStartupRetry) {
             hasRetriedSpeechStart = false
         }
@@ -559,7 +599,6 @@ class ReaderPlaybackService : MediaSessionService() {
             return
         }
 
-        ensureForegroundNotification()
         player?.play()
     }
 
@@ -625,9 +664,11 @@ class ReaderPlaybackService : MediaSessionService() {
             return
         }
 
-        val utteranceId = "pdf_segment_${ReaderPlaybackStore.uiState.value.currentSegmentIndex}"
+        val segmentIndex = ReaderPlaybackStore.uiState.value.currentSegmentIndex
+        val utteranceId = nextUtteranceId(segmentIndex)
         val playbackPlan = buildSpeechPlaybackPlan(playbackText)
         clearPendingRangeUpdate()
+        speechQueue.clear()
         currentUtteranceId = utteranceId
         currentUtteranceBaseOffset = ReaderPlaybackStore.uiState.value.currentCharOffset
         currentUtterancePlaybackPlan = playbackPlan
@@ -636,7 +677,54 @@ class ReaderPlaybackService : MediaSessionService() {
         val result = engine.speak(playbackPlan.spokenText, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
         if (result == TextToSpeech.ERROR) {
             recoverFromSpeechStartupFailure("Read aloud could not start.")
+            return
         }
+        topUpSpeechQueue(engine)
+    }
+
+    // Serial suffix keeps every utterance id unique: after a seek within the same
+    // segment, a stale onDone from the flushed utterance can no longer be mistaken
+    // for the replacement and trigger a premature advance.
+    private fun nextUtteranceId(segmentIndex: Int): String {
+        return "pdf_segment_${segmentIndex}_${utteranceSerial++}"
+    }
+
+    // Keeps the next segments queued inside the engine (QUEUE_ADD) so playback flows
+    // through segment boundaries without the onDone -> main thread -> speak() gap.
+    private fun topUpSpeechQueue(engine: TextToSpeech) {
+        val segmentCount = ReaderPlaybackStore.segmentCount()
+        var nextIndex = (speechQueue.lastOrNull()?.segmentIndex
+            ?: ReaderPlaybackStore.uiState.value.currentSegmentIndex) + 1
+        while (speechQueue.size < SPEECH_QUEUE_LOOKAHEAD && nextIndex < segmentCount) {
+            val playbackText = ReaderPlaybackStore.playbackTextForSegment(nextIndex)
+            if (playbackText == null) {
+                nextIndex++
+                continue
+            }
+            val plan = buildSpeechPlaybackPlan(playbackText)
+            val utteranceId = nextUtteranceId(nextIndex)
+            if (engine.speak(plan.spokenText, TextToSpeech.QUEUE_ADD, null, utteranceId) == TextToSpeech.ERROR) {
+                return
+            }
+            speechQueue.addLast(QueuedUtterance(utteranceId, nextIndex, plan))
+            nextIndex++
+        }
+    }
+
+    private fun promoteQueuedUtterance() {
+        val queued = speechQueue.removeFirstOrNull() ?: return
+        while (ReaderPlaybackStore.uiState.value.currentSegmentIndex < queued.segmentIndex) {
+            if (!ReaderPlaybackStore.advanceToNextSegment()) {
+                break
+            }
+        }
+        clearPendingRangeUpdate()
+        currentUtteranceId = queued.utteranceId
+        currentUtteranceBaseOffset = 0
+        currentUtterancePlaybackPlan = queued.plan
+        canceledUtteranceId = null
+        updateNotification()
+        tts?.let { topUpSpeechQueue(it) }
     }
 
     private fun scheduleDelayedNotReadyStatus() {
@@ -651,7 +739,12 @@ class ReaderPlaybackService : MediaSessionService() {
     private fun scheduleSpeechStartWatchdog(utteranceId: String) {
         speechStartWatchdogUtteranceId = utteranceId
         mainHandler.removeCallbacks(speechStartWatchdogRunnable)
-        mainHandler.postDelayed(speechStartWatchdogRunnable, SPEECH_START_TIMEOUT_MS)
+        val timeoutMs = if (engineFreshlyInitialized) {
+            FIRST_SPEECH_START_TIMEOUT_MS
+        } else {
+            SPEECH_START_TIMEOUT_MS
+        }
+        mainHandler.postDelayed(speechStartWatchdogRunnable, timeoutMs)
     }
 
     private fun cancelSpeechStartWatchdog() {
@@ -669,11 +762,23 @@ class ReaderPlaybackService : MediaSessionService() {
         cancelDelayedNotReadyStatus()
         cancelSpeechStartWatchdog()
         clearPendingRangeUpdate()
+        speechQueue.clear()
         currentUtteranceId = null
         currentUtteranceBaseOffset = 0
         currentUtterancePlaybackPlan = null
         canceledUtteranceId = null
         ReaderPlaybackStore.setSpeaking(false)
+
+        // First failure: re-speak on the existing engine. A slow first utterance
+        // (voice data still loading) must not pay a full engine teardown + rebind.
+        if (!hasSoftRetriedSpeechStart) {
+            hasSoftRetriedSpeechStart = true
+            tts?.stop()
+            if (player?.isPlaying == true) {
+                playCurrentSegment()
+                return
+            }
+        }
 
         if (!shouldRetrySpeechStartupForHeuristics(hasRetriedSpeechStart)) {
             ReaderPlaybackStore.setStatus(statusMessage)
@@ -733,6 +838,14 @@ class ReaderPlaybackService : MediaSessionService() {
         speechSettingsRepository.saveSelectedSpeed(clamped)
         tts?.setSpeechRate(clamped)
         updateNotification()
+        // The rate only applies to utterances submitted after this call; restart the
+        // current segment so the change is audible immediately instead of two
+        // queued segments later.
+        if (player?.isPlaying == true) {
+            currentUtteranceId?.let { canceledUtteranceId = it }
+            tts?.stop()
+            playCurrentSegment()
+        }
     }
 
     private fun queueRangeUpdate(start: Int, end: Int) {
@@ -902,6 +1015,12 @@ class ReaderPlaybackService : MediaSessionService() {
         val end: Int
     )
 
+    private data class QueuedUtterance(
+        val utteranceId: String,
+        val segmentIndex: Int,
+        val plan: SpeechPlaybackPlan
+    )
+
     companion object {
         private const val NOTIFICATION_CHANNEL_ID = "turing_pdf_playback"
         private const val NOTIFICATION_ID = 4101
@@ -919,15 +1038,28 @@ class ReaderPlaybackService : MediaSessionService() {
         private const val EXTRA_VOICE_NAME = "voice_name"
         private const val EXTRA_PROGRESS_FRACTION = "progress_fraction"
         private const val EXTRA_SEGMENT_INDEX = "segment_index"
+        private const val ACTION_WARM_UP = "org.read.mobile.action.WARM_UP"
         private const val SILENCE_DURATION_US = 86_400_000_000L
         private const val LOGICAL_TIMELINE_DURATION_MS = 1_000_000L
         private const val NOT_READY_STATUS_GRACE_MS = 1_500L
         private const val SPEECH_START_TIMEOUT_MS = 2_500L
+        private const val FIRST_SPEECH_START_TIMEOUT_MS = 6_500L
+        private const val SPEECH_QUEUE_LOOKAHEAD = 2
         private const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L
         private const val WAKE_LOCK_REFRESH_MS = 10 * 60 * 1000L
 
         fun play(context: Context) {
             startForeground(context, Intent(context, ReaderPlaybackService::class.java).setAction(ACTION_PLAY))
+        }
+
+        // Starts the service (and with it the TTS engine bind) without playing, so
+        // the first play tap does not pay the 1-3s cold engine initialization.
+        fun warmUp(context: Context) {
+            runCatching {
+                context.startService(
+                    Intent(context, ReaderPlaybackService::class.java).setAction(ACTION_WARM_UP)
+                )
+            }
         }
 
         fun pause(context: Context) {
