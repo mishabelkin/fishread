@@ -1152,6 +1152,84 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun mergeAccessibilityBlocks_preservesDomOrderDespiteInflatedLinkBounds() {
+        val blocks = listOf(
+            block(
+                "Some studies show a decline",
+                top = 100, left = 40, bottom = 140, right = 300,
+                isClickable = true
+            ),
+            block(
+                "in average self-reported sleep time, dropping by 13 minutes over 27 years, while other research finds an increase or no meaningful change at all.",
+                top = 104, left = 310, bottom = 150, right = 700
+            )
+        )
+        // The link's touch bounds start above its sentence line; a geometric sort
+        // would move it out of position. DOM order keeps the sentence intact.
+        val inflated = listOf(
+            blocks[0].copy(top = 62, bottom = 166),
+            blocks[1]
+        )
+
+        val merged = mergeAccessibilityBlocks(inflated, preserveSourceOrder = true)
+
+        val joined = merged.joinToString("\n")
+        assertTrue(joined.contains("Some studies show a decline in average self-reported sleep time"))
+    }
+
+    @Test
+    fun mergeAccessibilityBlocks_keepsShortLinkedSpansBetweenSentenceFragments() {
+        val merged = mergeAccessibilityBlocks(
+            listOf(
+                block(
+                    "Researchers often point to hunter-gatherer groups such as",
+                    top = 0, left = 40, bottom = 40, right = 700
+                ),
+                block(
+                    "the Hadza",
+                    top = 50, left = 40, bottom = 96, right = 180,
+                    isClickable = true
+                ),
+                block(
+                    "of Tanzania, who spend much of their lives outdoors in the company of others and are among the most studied hunter-gatherer communities on earth.",
+                    top = 104, left = 40, bottom = 150, right = 700
+                ),
+                block(
+                    "The following paragraph continues the article with an entirely separate thought that runs long enough to count as a substantial body block.",
+                    top = 400, left = 40, bottom = 440, right = 700
+                )
+            )
+        )
+
+        val joined = merged.joinToString("\n")
+        assertTrue(joined.contains("such as the Hadza of Tanzania"))
+    }
+
+    @Test
+    fun repairSplitSentenceBlocks_rejoinsLongerProseLinkedSpans() {
+        val repaired = repairSplitSentenceAccessibilityBlocks(
+            listOf(
+                "Researchers have documented the health effects of isolation for decades, and",
+                "one of the most concerning studies of loneliness came from the Whitehall II study",
+                "of British civil servants, which tracked thousands of workers over many years."
+            )
+        )
+
+        assertEquals(1, repaired.size)
+        assertTrue(repaired[0].contains("and one of the most concerning studies"))
+        assertTrue(repaired[0].contains("Whitehall II study of British civil servants"))
+    }
+
+    @Test
+    fun looksLikeProseLinkedSpan_acceptsSentenceTextRejectsHeadlines() {
+        assertTrue(looksLikeProseLinkedSpan("one of the most concerning studies of loneliness"))
+        assertTrue(looksLikeProseLinkedSpan("from the Whitehall II study"))
+        assertFalse(looksLikeProseLinkedSpan("36 Hours in Lisbon: A Perfect Weekend Itinerary"))
+        assertFalse(looksLikeProseLinkedSpan("Read More"))
+        assertFalse(looksLikeProseLinkedSpan("Trump on U.S. 250th Birthday: 'Nobody Can Be Like Us'"))
+    }
+
+    @Test
     fun repairSplitSentenceBlocks_doesNotGlueKickersOntoHeadlines() {
         val repaired = repairSplitSentenceAccessibilityBlocks(
             listOf(

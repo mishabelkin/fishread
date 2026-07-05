@@ -592,11 +592,12 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun extractCapturedBlocks(
         root: AccessibilityNodeInfo,
-        visibleOnly: Boolean = true
+        visibleOnly: Boolean = true,
+        preserveSourceOrder: Boolean = false
     ): List<String> {
         val rawBlocks = mutableListOf<AccessibilityTextBlock>()
         collectCandidateBlocks(root, rawBlocks, visibleOnly)
-        return mergeAccessibilityBlocks(rawBlocks)
+        return mergeAccessibilityBlocks(rawBlocks, preserveSourceOrder = preserveSourceOrder)
     }
 
     private fun collectCurrentWindowBlocks(
@@ -604,14 +605,15 @@ class ReadAccessibilityService : AccessibilityService() {
         root: AccessibilityNodeInfo
     ): WindowCaptureSummary {
         val activePackageName = root.packageName?.toString().orEmpty()
+        val browserSourceOrder = looksLikeBrowserPackage(activePackageName)
         val contentRoot = findBestScrollableNode(root)
         val visibleBlocks = (contentRoot ?: root).let { contentNode ->
-            extractCapturedBlocks(contentNode, visibleOnly = true)
+            extractCapturedBlocks(contentNode, visibleOnly = true, preserveSourceOrder = browserSourceOrder)
         }
         val exposedBlocks = if (shouldUseExposedAccessibilityBlocks(activePackageName, session.sourceLabel)) {
             contentRoot?.let { scrollTarget ->
                 try {
-                    extractCapturedBlocks(scrollTarget, visibleOnly = false)
+                    extractCapturedBlocks(scrollTarget, visibleOnly = false, preserveSourceOrder = browserSourceOrder)
                 } finally {
                     scrollTarget.recycle()
                 }
@@ -771,7 +773,7 @@ class ReadAccessibilityService : AccessibilityService() {
         val contentRoot = findBestScrollableNode(root)
         val visibleBlocks = try {
             trimBrowserFallbackBlocks(
-                extractCapturedBlocks(contentRoot ?: root, visibleOnly = true)
+                extractCapturedBlocks(contentRoot ?: root, visibleOnly = true, preserveSourceOrder = true)
                     .distinctBy(::normalizeAccessibilityToken),
                     sourceLabel = currentUrl
             )
@@ -1764,15 +1766,26 @@ private fun scoreScrollableNode(node: AccessibilityNodeInfo): Double {
     return score
 }
 
-internal fun mergeAccessibilityBlocks(blocks: List<AccessibilityTextBlock>): List<String> {
+internal fun mergeAccessibilityBlocks(
+    blocks: List<AccessibilityTextBlock>,
+    preserveSourceOrder: Boolean = false
+): List<String> {
     if (blocks.isEmpty()) {
         return emptyList()
     }
 
-    val ordered = blocks
+    // Browsers emit accessibility nodes in DOM order — the true reading order.
+    // Re-sorting by geometry tears inline links (inflated touch bounds) out of
+    // their sentences and clusters them into junk blocks on link-dense pages.
+    // The geometric sort remains for non-browser apps with arbitrary layouts.
+    val deduplicated = blocks
         .filterNot(::looksLikeNoisyAccessibilityBlock)
         .distinctBy { normalizeAccessibilityToken(it.text) }
-        .sortedWith(::compareAccessibilityBlocksForReadingOrder)
+    val ordered = if (preserveSourceOrder) {
+        deduplicated
+    } else {
+        deduplicated.sortedWith(::compareAccessibilityBlocksForReadingOrder)
+    }
 
     val merged = mutableListOf<AccessibilityTextBlock>()
     for (block in ordered) {
@@ -1825,10 +1838,12 @@ internal fun repairSplitSentenceAccessibilityBlocks(blocks: List<String>): List<
             (previousLast.isLowerCase() || previousLast == ',')
         val startsLowercase = block.firstOrNull()?.isLowerCase() == true
         val nextStartsLowercase = blocks.getOrNull(index + 1)?.firstOrNull()?.isLowerCase() == true
+        val endsMidSentence = block.lastOrNull()?.let { it != '.' && it != '!' && it != '?' } == true
+        val shortSpanShape = block.length in 3..72 &&
+            block.split(' ').count { it.isNotBlank() } <= 6
         val looksLikeBridgingSpan = nextStartsLowercase &&
-            block.length in 3..72 &&
-            block.split(' ').count { it.isNotBlank() } <= 6 &&
-            block.lastOrNull()?.let { it != '.' && it != '!' && it != '?' } == true
+            endsMidSentence &&
+            (shortSpanShape || looksLikeProseLinkedSpan(block))
 
         if (previous != null && previousEndsMidSentence && (startsLowercase || looksLikeBridgingSpan)) {
             repaired[repaired.lastIndex] = joinAccessibilityBlockText(previous, block)
@@ -2164,6 +2179,35 @@ private fun shouldKeepAccessibilityBlock(
         return true
     }
 
+    // Short spans ("the Hadza") split a sentence into short fragments, so the
+    // substantial-neighbor test fails; mid-sentence context is the real signal.
+    // A kicker between a headline and a paragraph never sees a lowercase
+    // continuation, and label rows follow sentence-final punctuation.
+    if (current.isClickable && looksLikeInlineLinkedAccessibilityText(normalized)) {
+        val nextText = next?.text?.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")?.trim()
+        if (nextText?.firstOrNull()?.isLowerCase() == true) {
+            return true
+        }
+        val previousLast = previous?.text
+            ?.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")
+            ?.trimEnd()
+            ?.lastOrNull()
+        val previousEndsMidSentence = previousLast != null &&
+            (previousLast.isLowerCase() || previousLast == ',')
+        val currentEndsSentence = normalized.lastOrNull() in setOf('.', '!', '?')
+        if (previousEndsMidSentence && currentEndsSentence) {
+            return true
+        }
+    }
+
+    // Longer linked passages ("one of the most concerning studies … from the
+    // Whitehall II study") exceed the inline-span shape but are unmistakably
+    // prose: mostly lowercase words. Nav links and recirculation headlines are
+    // title-cased and stay droppable.
+    if (current.isClickable && looksLikeProseLinkedSpan(normalized)) {
+        return true
+    }
+
     if (current.isClickable && normalized.length <= 60 && wordCount <= 10) {
         return false
     }
@@ -2173,6 +2217,22 @@ private fun shouldKeepAccessibilityBlock(
     }
 
     return true
+}
+
+internal fun looksLikeProseLinkedSpan(text: String): Boolean {
+    val normalized = text.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
+    if (normalized.length !in 12..120) {
+        return false
+    }
+    if (looksLikeAccessibilityUiJunkText(normalized)) {
+        return false
+    }
+    val tokens = normalized.split(' ').filter { it.isNotBlank() }
+    if (tokens.size !in 3..16) {
+        return false
+    }
+    val lowercaseInitialTokens = tokens.count { it.firstOrNull()?.isLowerCase() == true }
+    return lowercaseInitialTokens >= maxOf(2, (tokens.size * 3 + 4) / 5)
 }
 
 private fun isSubstantialAccessibilityBlock(block: AccessibilityTextBlock): Boolean {
