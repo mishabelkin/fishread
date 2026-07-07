@@ -3,15 +3,23 @@ package org.read.mobile
 import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Context
 import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.TextView
 import android.widget.Toast
 import java.net.URI
 import java.util.Locale
@@ -396,18 +404,42 @@ private fun sanitizeAccessibilityUrl(url: String): String {
     return url.trim().trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}')
 }
 
+// Every plain getChild() is a binder round-trip; on a long article the tree has
+// thousands of nodes, so full walks cost seconds. Hybrid descendant prefetch
+// (API 33+) batches whole subtrees into single IPC calls.
+private fun AccessibilityNodeInfo.childWithPrefetch(index: Int): AccessibilityNodeInfo? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        getChild(index, AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_HYBRID)
+    } else {
+        getChild(index)
+    }
+}
+
 class ReadAccessibilityService : AccessibilityService() {
     companion object {
         private const val LOG_TAG = "ReadAccessibility"
         // WSJ-style pages virtualize: text only enters the accessibility tree as
-        // it renders, and rendering lags each scroll by up to ~1s. A short settle
-        // or an early stall exit truncates long articles to fragments. The step
-        // cap governs only worst-case length — reaching the page bottom
-        // (scroll action returns false) still ends the capture immediately.
+        // it renders, and rendering lags each scroll. The step cap governs only
+        // worst-case length — reaching the page bottom (scroll action returns
+        // false) still ends the capture immediately. When the tree already looked
+        // fully exposed at tap time (NYT), scrolling is only a completeness
+        // double-check, so the stall exit is fast; pages that showed signs of
+        // virtualization get the patient budget.
         private const val MAX_AUTO_SCROLL_STEPS = 36
-        private const val MAX_STALLED_SCROLL_STEPS = 4
-        private const val SCROLL_SETTLE_DELAY_MS = 900L
-        private const val NEXT_SCROLL_DELAY_MS = 90L
+        // Stall limits count QUIET COLLECTS (collection passes that add nothing).
+        private const val PATIENT_STALLED_SCROLL_STEPS = 2
+        private const val FAST_STALLED_SCROLL_STEPS = 1
+        private const val SCROLL_SETTLE_DELAY_MS = 650L
+        private const val NEXT_SCROLL_DELAY_MS = 60L
+        private const val THIN_CAPTURE_RETRY_DELAY_MS = 1_200L
+
+        // Rendered nodes persist in the tree, so scrolling two viewports before
+        // each settle halves the waits, and the expensive collection pass (a full
+        // walk of the accumulated tree) only needs to run every few cycles for
+        // growth/footer detection — the final collect sweeps everything anyway.
+        private const val SCROLL_REPEAT_GAP_MS = 140L
+        private const val COLLECT_EVERY_CYCLES = 3
+        private const val INTERMEDIATE_SETTLE_DELAY_MS = 250L
         private const val BROWSER_URL_TRACK_MAX_AGE_MS = 60_000L
         private const val BROWSER_URL_TRACK_THROTTLE_MS = 1_000L
     }
@@ -440,11 +472,13 @@ class ReadAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterAccessibilityButtonCallbackIfSupported()
+        hideCollectingOverlay()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         unregisterAccessibilityButtonCallbackIfSupported()
+        hideCollectingOverlay()
         return super.onUnbind(intent)
     }
 
@@ -484,7 +518,6 @@ class ReadAccessibilityService : AccessibilityService() {
 
         if (currentUrl != null && shouldReopenReaderForCurrentUrl(playbackState, currentUrl)) {
             startActivity(ReaderAccessibilityIntents.createOpenReaderIntent(this))
-            showToast(getString(R.string.accessibility_capture_opened))
             return
         }
 
@@ -517,7 +550,6 @@ class ReadAccessibilityService : AccessibilityService() {
                         fallbackCapture = browserFallbackCapture
                     )
                 )
-                showToast(getString(R.string.accessibility_capture_opened))
                 return
             }
 
@@ -538,7 +570,6 @@ class ReadAccessibilityService : AccessibilityService() {
                         fallbackCapture = browserFallbackCapture
                     )
                 )
-                showToast(getString(R.string.accessibility_capture_opened))
                 return
             }
 
@@ -551,8 +582,9 @@ class ReadAccessibilityService : AccessibilityService() {
             )
             initialScrollTarget?.recycle()
             if (shouldAutoScroll) {
+                session.fullyExposedAtStart = windowSummary.alreadyExposedEnough
                 activeCaptureSession = session
-                showToast(getString(R.string.accessibility_capture_collecting))
+                showCollectingOverlay()
                 scheduleNextAutoScrollStep()
             } else {
                 finishCapture(session)
@@ -582,8 +614,9 @@ class ReadAccessibilityService : AccessibilityService() {
         )
         initialScrollTarget?.recycle()
         if (shouldAutoScroll) {
+            session.fullyExposedAtStart = windowSummary.alreadyExposedEnough
             activeCaptureSession = session
-            showToast(getString(R.string.accessibility_capture_collecting))
+            showCollectingOverlay()
             scheduleNextAutoScrollStep()
         } else {
             finishCapture(session)
@@ -602,24 +635,39 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun collectCurrentWindowBlocks(
         session: AccessibilityCaptureSession,
-        root: AccessibilityNodeInfo
+        root: AccessibilityNodeInfo,
+        skipVisiblePass: Boolean = false,
+        preferredContentRoot: AccessibilityNodeInfo? = null
     ): WindowCaptureSummary {
         val activePackageName = root.packageName?.toString().orEmpty()
         val browserSourceOrder = looksLikeBrowserPackage(activePackageName)
-        val contentRoot = findBestScrollableNode(root)
-        val visibleBlocks = (contentRoot ?: root).let { contentNode ->
-            extractCapturedBlocks(contentNode, visibleOnly = true, preserveSourceOrder = browserSourceOrder)
+        // The session's cached scroll target saves a full-tree search per cycle;
+        // it must not be recycled here (the session owns it).
+        val cachedRoot = preferredContentRoot?.takeIf { it.refresh() }
+        val contentRoot = cachedRoot ?: findBestScrollableNode(root)
+        // During scroll steps the exposed pass is a superset of the visible one;
+        // skipping the visible traversal halves the per-cycle tree walk.
+        val visibleBlocks = if (skipVisiblePass) {
+            emptyList()
+        } else {
+            (contentRoot ?: root).let { contentNode ->
+                extractCapturedBlocks(contentNode, visibleOnly = true, preserveSourceOrder = browserSourceOrder)
+            }
         }
         val exposedBlocks = if (shouldUseExposedAccessibilityBlocks(activePackageName, session.sourceLabel)) {
             contentRoot?.let { scrollTarget ->
                 try {
                     extractCapturedBlocks(scrollTarget, visibleOnly = false, preserveSourceOrder = browserSourceOrder)
                 } finally {
-                    scrollTarget.recycle()
+                    if (scrollTarget !== cachedRoot) {
+                        scrollTarget.recycle()
+                    }
                 }
             }.orEmpty()
         } else {
-            contentRoot?.recycle()
+            if (contentRoot !== cachedRoot) {
+                contentRoot?.recycle()
+            }
             emptyList()
         }
 
@@ -649,6 +697,54 @@ class ReadAccessibilityService : AccessibilityService() {
         )
     }
 
+    // Accessibility services may add TYPE_ACCESSIBILITY_OVERLAY windows without
+    // the system-alert permission; the pill stays up for the whole collection
+    // instead of a toast that fades after a few seconds.
+    private var collectingOverlayView: View? = null
+
+    private fun showCollectingOverlay() {
+        if (collectingOverlayView != null) {
+            return
+        }
+        val density = resources.displayMetrics.density
+        fun dp(value: Int): Int = (value * density).toInt()
+
+        val pill = TextView(this).apply {
+            text = getString(R.string.accessibility_capture_collecting)
+            setTextColor(AndroidColor.WHITE)
+            textSize = 13f
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(0xCC202124.toInt())
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(56)
+        }
+        runCatching {
+            (getSystemService(Context.WINDOW_SERVICE) as WindowManager).addView(pill, params)
+            collectingOverlayView = pill
+        }
+    }
+
+    private fun hideCollectingOverlay() {
+        collectingOverlayView?.let { view ->
+            runCatching {
+                (getSystemService(Context.WINDOW_SERVICE) as WindowManager).removeView(view)
+            }
+        }
+        collectingOverlayView = null
+    }
+
     private fun scheduleNextAutoScrollStep() {
         mainHandler.postDelayed(
             { runAutoScrollStep() },
@@ -656,49 +752,119 @@ class ReadAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun looksLikeCaptureTerminalFooter(text: String): Boolean {
+        val lower = text.lowercase(Locale.US)
+        return (lower.contains("copyright") && lower.contains("all rights reserved")) ||
+            lower.startsWith("a version of this article appears in print") ||
+            lower.contains("market data powered by celtra")
+    }
+
+    private fun stalledScrollLimitFor(session: AccessibilityCaptureSession): Int {
+        return if (session.fullyExposedAtStart) {
+            FAST_STALLED_SCROLL_STEPS
+        } else {
+            PATIENT_STALLED_SCROLL_STEPS
+        }
+    }
+
     private fun runAutoScrollStep() {
         val session = activeCaptureSession ?: return
-        if (session.scrollStepCount >= MAX_AUTO_SCROLL_STEPS || session.stalledScrollCount >= MAX_STALLED_SCROLL_STEPS) {
+        if (session.scrollStepCount >= MAX_AUTO_SCROLL_STEPS || session.stalledScrollCount >= stalledScrollLimitFor(session)) {
             finishCapture(session)
             return
         }
 
-        val root = rootInActiveWindow
-        if (root == null) {
+        if (!performForwardScroll(session)) {
             finishCapture(session)
             return
         }
-
-        val scrollTarget = findBestScrollableNode(root)
-        if (scrollTarget == null) {
-            finishCapture(session)
-            return
-        }
-
-        val didScroll = scrollTarget.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-        scrollTarget.recycle()
-        if (!didScroll) {
-            finishCapture(session)
-            return
-        }
-
         session.scrollStepCount += 1
+
+        // Second viewport before the settle: rendered nodes persist in the tree,
+        // so one collection sweeps both and the 650ms settle is paid once.
         mainHandler.postDelayed(
             {
+                if (activeCaptureSession !== session) {
+                    return@postDelayed
+                }
+                val reachedBottom = !performForwardScroll(session)
+                session.cyclesSinceCollect += 1
+                // Collect only when needed: at the bottom, on the cadence, or on
+                // fully-exposed pages where the whole capture is a quick check.
+                val shouldCollect = reachedBottom ||
+                    session.fullyExposedAtStart ||
+                    session.cyclesSinceCollect >= COLLECT_EVERY_CYCLES
+                if (shouldCollect) {
+                    settleAndCollect(session, reachedBottom)
+                } else {
+                    mainHandler.postDelayed(
+                        { scheduleNextAutoScrollStep() },
+                        INTERMEDIATE_SETTLE_DELAY_MS
+                    )
+                }
+            },
+            SCROLL_REPEAT_GAP_MS
+        )
+    }
+
+    private fun performForwardScroll(session: AccessibilityCaptureSession): Boolean {
+        session.scrollTargetNode?.let { cached ->
+            if (cached.refresh() && cached.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
+                return true
+            }
+            cached.recycle()
+            session.scrollTargetNode = null
+        }
+        val root = rootInActiveWindow ?: return false
+        val scrollTarget = findBestScrollableNode(root) ?: return false
+        session.scrollTargetNode = scrollTarget
+        return scrollTarget.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
+    }
+
+    private fun settleAndCollect(session: AccessibilityCaptureSession, reachedBottom: Boolean) {
+        mainHandler.postDelayed(
+            {
+                if (activeCaptureSession !== session) {
+                    return@postDelayed
+                }
                 val refreshedRoot = rootInActiveWindow
                 if (refreshedRoot == null) {
                     finishCapture(session)
                     return@postDelayed
                 }
 
-                val added = collectCurrentWindowBlocks(session, refreshedRoot)
+                val collectStartMs = SystemClock.elapsedRealtime()
+                val added = collectCurrentWindowBlocks(
+                    session,
+                    refreshedRoot,
+                    skipVisiblePass = true,
+                    preferredContentRoot = session.scrollTargetNode
+                )
+                Log.i(
+                    LOG_TAG,
+                    "Capture collect at step ${session.scrollStepCount}: +${added.newBlockCount} blocks " +
+                        "(${session.blocks.size} total) in ${SystemClock.elapsedRealtime() - collectStartMs}ms"
+                )
+                session.cyclesSinceCollect = 0
                 if (added.newBlockCount == 0) {
                     session.stalledScrollCount += 1
                 } else {
                     session.stalledScrollCount = 0
                 }
 
-                if (session.scrollStepCount >= MAX_AUTO_SCROLL_STEPS || session.stalledScrollCount >= MAX_STALLED_SCROLL_STEPS) {
+                // The copyright/print-edition footer is the end of readable
+                // content: stop now instead of scrolling recirculation and
+                // paying the stall tail.
+                val sawTerminalFooter = session.blocks
+                    .takeLast(added.newBlockCount.coerceIn(1, 8))
+                    .any(::looksLikeCaptureTerminalFooter)
+
+                if (
+                    reachedBottom ||
+                    sawTerminalFooter ||
+                    session.scrollStepCount >= MAX_AUTO_SCROLL_STEPS ||
+                    session.stalledScrollCount >= stalledScrollLimitFor(session)
+                ) {
                     finishCapture(session)
                 } else {
                     scheduleNextAutoScrollStep()
@@ -710,6 +876,8 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun finishCapture(session: AccessibilityCaptureSession) {
         activeCaptureSession = null
+        session.scrollTargetNode?.recycle()
+        session.scrollTargetNode = null
         val browserUrl = session.sourceLabel?.takeIf(::looksLikeBrowserOpenableUrl)
         val openBlocks = if (browserUrl != null) {
             trimBrowserFallbackBlocks(
@@ -728,10 +896,36 @@ class ReadAccessibilityService : AccessibilityService() {
         // truncates it; route through the network fetch instead and keep the thin
         // capture only as the fallback.
         if (capturedText.length < 120 || isThinBrowserCapture(browserUrl, openBlocks, capturedText)) {
+            // Thin often just means the tap landed before the page finished
+            // hydrating; one delayed re-collect usually finds the full tree.
+            if (!session.thinRetryDone && browserUrl != null) {
+                session.thinRetryDone = true
+                activeCaptureSession = session
+                showCollectingOverlay()
+                mainHandler.postDelayed(
+                    {
+                        if (activeCaptureSession !== session) {
+                            return@postDelayed
+                        }
+                        rootInActiveWindow?.let { refreshedRoot ->
+                            collectCurrentWindowBlocks(session, refreshedRoot)
+                        }
+                        finishCapture(session)
+                    },
+                    THIN_CAPTURE_RETRY_DELAY_MS
+                )
+                return
+            }
+            hideCollectingOverlay()
             browserUrl?.let { fallbackUrl ->
+                // Attach the capture even when thin: substantive-ness decides
+                // whether it is PREFERRED over the fetch, but a thin snapshot as
+                // the failure fallback still beats an empty error screen when the
+                // fetch hits a paywall.
                 val fallbackCapture = buildBrowserFallbackCaptureFromBlocks(
                     currentUrl = fallbackUrl,
-                    blocks = openBlocks
+                    blocks = openBlocks,
+                    requireSubstantive = false
                 )
                 Log.i(
                     LOG_TAG,
@@ -744,7 +938,6 @@ class ReadAccessibilityService : AccessibilityService() {
                         fallbackCapture = fallbackCapture
                     )
                 )
-                showToast(getString(R.string.accessibility_capture_opened))
                 return
             }
             if (capturedText.length < 120) {
@@ -752,6 +945,7 @@ class ReadAccessibilityService : AccessibilityService() {
                 return
             }
         }
+        hideCollectingOverlay()
 
         val title = openBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
         startActivity(
@@ -762,7 +956,6 @@ class ReadAccessibilityService : AccessibilityService() {
                 sourceLabel = session.sourceLabel
             )
         )
-        showToast(getString(R.string.accessibility_capture_opened))
     }
 
     private fun buildImmediateBrowserFallbackCapture(
@@ -803,7 +996,8 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun buildBrowserFallbackCaptureFromBlocks(
         currentUrl: String,
-        blocks: List<String>
+        blocks: List<String>,
+        requireSubstantive: Boolean = true
     ): BrowserOpenFallbackCapture? {
         val trimmedBlocks = trimBrowserFallbackBlocks(
             blocks
@@ -816,7 +1010,7 @@ class ReadAccessibilityService : AccessibilityService() {
             title = trimmedBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle),
             sourceLabel = currentUrl,
             url = currentUrl
-        )?.takeIf(::isSubstantiveBrowserOpenFallbackCapture)
+        )?.takeIf { !requireSubstantive || isSubstantiveBrowserOpenFallbackCapture(it) }
     }
 
     private fun findBrowserCurrentUrl(root: AccessibilityNodeInfo): String? {
@@ -871,7 +1065,7 @@ class ReadAccessibilityService : AccessibilityService() {
             }
 
             for (index in 0 until node.childCount) {
-                node.getChild(index)?.let { child ->
+                node.childWithPrefetch(index)?.let { child ->
                     try {
                         visit(child)
                     } finally {
@@ -916,7 +1110,7 @@ class ReadAccessibilityService : AccessibilityService() {
             }
 
             for (index in 0 until node.childCount) {
-                node.getChild(index)?.let { child ->
+                node.childWithPrefetch(index)?.let { child ->
                     try {
                         visit(child)
                     } finally {
@@ -960,7 +1154,7 @@ class ReadAccessibilityService : AccessibilityService() {
         }
 
         for (index in 0 until node.childCount) {
-            node.getChild(index)?.let { child ->
+            node.childWithPrefetch(index)?.let { child ->
                 collectCandidateBlocks(child, output, visibleOnly)
                 child.recycle()
             }
@@ -1059,7 +1253,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val normalizedNodeText = normalizeAccessibilityToken(nodeText)
         for (index in 0 until node.childCount) {
-            val child = node.getChild(index) ?: continue
+            val child = node.childWithPrefetch(index) ?: continue
             try {
                 val childCandidate = resolveAccessibilityNodeTextCandidate(
                     rawText = child.text?.toString(),
@@ -1668,6 +1862,11 @@ private fun looksLikeInlineArticleAccessibilityText(text: String): Boolean {
 }
 
 private data class AccessibilityCaptureSession(
+    var fullyExposedAtStart: Boolean = false,
+    var thinRetryDone: Boolean = false,
+    var cyclesSinceCollect: Int = 0,
+    // Re-finding the scroll target walks the whole tree; cache it per session.
+    var scrollTargetNode: AccessibilityNodeInfo? = null,
     val blocks: MutableList<String> = mutableListOf(),
     val seenTokens: MutableSet<String> = linkedSetOf(),
     val sourceLabel: String? = null,
@@ -1713,7 +1912,7 @@ private fun findBestScrollableNode(root: AccessibilityNodeInfo): AccessibilityNo
         }
 
         for (index in 0 until node.childCount) {
-            node.getChild(index)?.let { child ->
+            node.childWithPrefetch(index)?.let { child ->
                 try {
                     visit(child)
                 } finally {

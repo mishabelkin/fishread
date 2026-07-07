@@ -690,7 +690,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         loadingMessage = "",
                         document = document,
                         errorMessage = null,
-                        snackbarMessage = app.getString(R.string.message_captured_text_opened),
+                        // The document appearing is its own confirmation; no snackbar.
+                        snackbarMessage = null,
                         history = history
                     )
                 }
