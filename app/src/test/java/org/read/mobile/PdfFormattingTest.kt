@@ -371,6 +371,86 @@ class PdfFormattingTest {
     }
 
     @Test
+    fun formatReaderContent_keepsNumberedCapsSectionHeadingsAndFigureMentionsInBody() {
+        val pages = listOf(
+            """
+            A Study of Section Headings
+
+            The introduction paragraph explains the motivation of the work and cites the pipeline that is shown in Figure 1: data is first ingested, then normalized, and finally scored by the ranking model described below.
+            """.trimIndent(),
+            """
+            2 RELATED WORK
+
+            Prior work has examined extraction quality across many document classes, and the pipeline is shown in Figure 3: a two-stage design that first segments pages and then reconstructs paragraphs from raw lines.
+            """.trimIndent()
+        )
+
+        val formatted = formatReaderContent(pages, "paper.pdf")
+        val contentText = formatted.contentBlocks.joinToString(" ") { it.text }
+
+        assertTrue(contentText.contains("2 RELATED WORK"))
+        assertTrue(contentText.contains("shown in Figure 1: data is first ingested"))
+        assertTrue(contentText.contains("shown in Figure 3: a two-stage design"))
+    }
+
+    @Test
+    fun formatReaderContent_keepsChapterHeadingsAcrossPages() {
+        val pages = (1..3).map { chapter ->
+            """
+            Chapter $chapter
+
+            The body of chapter $chapter carries several sentences of ordinary narrative text so the page has real content beyond its heading and can be treated as a full page of the book.
+            """.trimIndent()
+        }
+
+        val formatted = formatReaderContent(pages, "book.pdf")
+        val contentText = formatted.contentBlocks.joinToString(" ") { it.text }
+
+        assertTrue(contentText.contains("Chapter 2"))
+        assertTrue(contentText.contains("Chapter 3"))
+    }
+
+    @Test
+    fun formatReaderContent_preservesCompoundHyphensAndJoinsLineBreakHyphens() {
+        val pages = listOf(
+            """
+            Hyphenation Study
+
+            The model achieves state-of-
+            the-art results after being pre-
+            trained on a large corpus, which demonstrates that careful hyphen handling matters for readable extraction output.
+            """.trimIndent()
+        )
+
+        val formatted = formatReaderContent(pages, "paper.pdf")
+        val contentText = formatted.contentBlocks.joinToString(" ") { it.text }
+
+        assertTrue(contentText.contains("state-of-the-art"))
+        assertTrue(contentText.contains("pretrained on a large corpus"))
+    }
+
+    @Test
+    fun formatReaderContent_keepsColonLedNumberedListsAtPageBottom() {
+        val pages = listOf(
+            """
+            Contributions Overview
+
+            This paper makes progress on several long-standing extraction problems that appear across many academic document classes, and it demonstrates the improvements on a broad benchmark suite of real papers collected from public archives.
+
+            The full set of results is summarized in a compact list at the bottom of this page. Our contributions are:
+            1. A benchmark that measures paragraph reconstruction quality across engines.
+            2. A selection heuristic that avoids penalizing ordinary hyphenated vocabulary.
+            """.trimIndent()
+        )
+
+        val formatted = formatReaderContent(pages, "paper.pdf")
+        val contentText = formatted.contentBlocks.joinToString(" ") { it.text }
+
+        assertTrue(contentText.contains("A benchmark that measures paragraph reconstruction"))
+        assertTrue(contentText.contains("A selection heuristic that avoids penalizing"))
+    }
+
+    @Test
     fun formatReaderContent_moves_marked_author_lines_and_figure_examples_out_of_pdf_body() {
         val pages = listOf(
             """

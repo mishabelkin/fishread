@@ -22,11 +22,6 @@ private val BODY_START_CUE_REGEX = Regex(
     """^(artificial intelligence|large language models|recent|reasoning models|while |therefore|nevertheless|in this paper|we propose)\b""",
     RegexOption.IGNORE_CASE
 )
-private val HYPHENATED_PREFIXES = setOf(
-    "anti", "co", "cross", "de", "inter", "intra", "macro", "meta", "micro",
-    "mid", "multi", "neo", "non", "over", "post", "pre", "pro", "pseudo",
-    "re", "semi", "self", "sub", "super", "trans", "ultra", "under"
-)
 
 private data class SanitizedPdfLine(
     val text: String,
@@ -648,8 +643,10 @@ private fun normalizeParagraph(lines: List<String>): String {
             val nextWordStart = clean.firstOrNull { it.isLetterOrDigit() }
             if (previousEndsWithHyphen && nextWordStart != null) {
                 val previousFragment = trailingWordFragment(builder)
+                val fragmentPrecededByHyphen = builder
+                    .getOrNull(builder.lastIndex - 1 - previousFragment.length) == '-'
                 when {
-                    shouldPreserveLineBreakHyphen(previousFragment, nextWordStart) -> Unit
+                    shouldPreserveLineBreakHyphen(previousFragment, nextWordStart, fragmentPrecededByHyphen) -> Unit
                     shouldDropLineBreakHyphen(previousFragment, nextWordStart) -> builder.deleteCharAt(builder.lastIndex)
                     else -> builder.append(' ')
                 }
@@ -678,20 +675,28 @@ private fun trailingWordFragment(builder: StringBuilder): String {
     return builder.substring(index + 1, builder.lastIndex)
 }
 
-private fun shouldPreserveLineBreakHyphen(previousFragment: String, nextWordStart: Char): Boolean {
+private fun shouldPreserveLineBreakHyphen(
+    previousFragment: String,
+    nextWordStart: Char,
+    fragmentPrecededByHyphen: Boolean
+): Boolean {
     if (previousFragment.isBlank()) {
         return false
+    }
+
+    // "state-of-\nthe-art": the fragment before the line-break hyphen is itself
+    // part of a hyphenated compound, so the hyphen is real, not a line break.
+    if (fragmentPrecededByHyphen) {
+        return true
     }
 
     if (nextWordStart.isUpperCase() || nextWordStart.isDigit()) {
         return true
     }
 
-    val lower = previousFragment.lowercase()
-    if (lower in HYPHENATED_PREFIXES) {
-        return true
-    }
-
+    // A prefix whitelist here preserved WRONG hyphens ("trans-former",
+    // "re-sults"): typesetters split words at any syllable, so a lowercase
+    // continuation always means the hyphen came from the line break.
     return previousFragment.any(Char::isLetter) &&
         previousFragment.all { !it.isLetter() || it.isUpperCase() }
 }
@@ -701,9 +706,7 @@ private fun shouldDropLineBreakHyphen(previousFragment: String, nextWordStart: C
         return false
     }
 
-    return nextWordStart.isLowerCase() &&
-        previousFragment.any(Char::isLowerCase) &&
-        previousFragment.lowercase() !in HYPHENATED_PREFIXES
+    return nextWordStart.isLowerCase() && previousFragment.any(Char::isLowerCase)
 }
 
 private fun mergeShortParagraphs(blocks: List<ReaderBlock>): List<ReaderBlock> {
@@ -813,7 +816,13 @@ private fun shouldDropLine(
         return true
     }
 
-    if (looksLikeNumberedRunningHeaderFooterLine(clean, line.pageIndex)) {
+    if (
+        looksLikeNumberedRunningHeaderFooterLine(
+            text = clean,
+            pageIndex = line.pageIndex,
+            repeatsAcrossPages = signature in repeatedShortLines
+        )
+    ) {
         return true
     }
 
@@ -821,7 +830,13 @@ private fun shouldDropLine(
         return true
     }
 
-    if (signature in repeatedShortLines && looksLikeRunningHeaderFooterCandidate(clean)) {
+    // Digit-normalized repetition also matches structural headings ("Chapter 3"
+    // repeats as "chapter #") and transcript speaker tags; those are content.
+    if (
+        signature in repeatedShortLines &&
+        looksLikeRunningHeaderFooterCandidate(clean) &&
+        !looksLikeStructuralRepeatingHeading(clean)
+    ) {
         return true
     }
 
@@ -845,7 +860,11 @@ private fun looksLikeArxivHeaderFooterLine(text: String): Boolean {
     ).containsMatchIn(clean)
 }
 
-private fun looksLikeNumberedRunningHeaderFooterLine(text: String, pageIndex: Int): Boolean {
+private fun looksLikeNumberedRunningHeaderFooterLine(
+    text: String,
+    pageIndex: Int,
+    repeatsAcrossPages: Boolean
+): Boolean {
     if (pageIndex == 0) {
         return false
     }
@@ -856,8 +875,24 @@ private fun looksLikeNumberedRunningHeaderFooterLine(text: String, pageIndex: In
         return false
     }
 
+    // ACM/IEEE section headings ("2 RELATED WORK") are numbered ALL-CAPS lines
+    // that appear exactly once; a running header repeats across pages.
     return looksLikeAuthorNameLine(remainder) ||
-        (remainder == remainder.uppercase() && !remainder.endsWith(".") && remainder.count(Char::isLetter) >= 8)
+        (
+            repeatsAcrossPages &&
+                remainder == remainder.uppercase() &&
+                !remainder.endsWith(".") &&
+                remainder.count(Char::isLetter) >= 8
+            )
+}
+
+private fun looksLikeStructuralRepeatingHeading(text: String): Boolean {
+    val clean = text.trim()
+    if (Regex("""^(chapter|part|section|book|act|lesson)\s+[0-9ivxlcdm]+\b.*$""", RegexOption.IGNORE_CASE).matches(clean)) {
+        return true
+    }
+    // Transcript speaker tags ("SMITH:", "Interviewer:") repeat by design.
+    return Regex("""^[A-Z][\p{L}.'\- ]{1,24}:$""").matches(clean)
 }
 
 private fun looksLikeRunningHeaderFooterCandidate(text: String): Boolean {
@@ -1093,6 +1128,17 @@ private fun extractTrailingFootnotes(pageLines: MutableList<String>): List<Strin
     val tailIndices = nonBlankIndices.takeLast(5)
     val startIndex = tailIndices.indexOfFirst { looksLikeFootnoteStart(pageLines[it]) }
     if (startIndex == -1) {
+        return emptyList()
+    }
+
+    // A numbered list introduced by a colon ("Our contributions are:") is body
+    // content that happens to sit at the page bottom, not footnotes.
+    val firstFootnoteLineIndex = tailIndices[startIndex]
+    val leadInIndex = nonBlankIndices
+        .indexOf(firstFootnoteLineIndex)
+        .takeIf { it > 0 }
+        ?.let { nonBlankIndices[it - 1] }
+    if (leadInIndex != null && pageLines[leadInIndex].trim().endsWith(":")) {
         return emptyList()
     }
 
@@ -1406,36 +1452,54 @@ private fun extractTabularArtifactParagraphs(
     return remainingContent to extractedFootnotes
 }
 
+// Captions and transcript excerpts are relocated to footnotes only when the
+// block is caption-SHAPED: marker at the START and caption-sized. A contains()
+// match or an unbounded block moved merged caption+body paragraphs (routine in
+// two-column extractions) out of the reading flow on ordinary papers, and body
+// prose like "…is shown in Figure 1: data flows…" was swallowed whole.
+private const val MAX_EMBEDDED_FIGURE_CAPTION_CHARS = 400
+
 private fun looksLikeEmbeddedFigureSectionStart(text: String): Boolean {
     val clean = text.trim()
     val lower = clean.lowercase()
-    return Regex("""^\([a-z]\)\s+""", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
-        Regex("""^(figure|fig\.|table)\s+\d+[:.]""", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
-        looksLikeEmbeddedTranscriptBlob(clean) ||
+    if (looksLikeEmbeddedTranscriptBlob(clean)) {
+        return true
+    }
+    if (
         lower.startsWith("user:") ||
         lower.startsWith("assistant:") ||
         lower.startsWith("tool call:") ||
-        lower.startsWith("tool output:") ||
-        lower.contains("figure 1:")
+        lower.startsWith("tool output:")
+    ) {
+        return true
+    }
+    if (clean.length > MAX_EMBEDDED_FIGURE_CAPTION_CHARS) {
+        return false
+    }
+    return Regex("""^\([a-z]\)\s+""", RegexOption.IGNORE_CASE).containsMatchIn(clean) ||
+        Regex("""^(figure|fig\.|table)\s+\d+[:.]""", RegexOption.IGNORE_CASE).containsMatchIn(clean)
 }
 
 private fun looksLikeEmbeddedFigureSectionContinuation(text: String): Boolean {
     val clean = text.trim()
-    val lower = clean.lowercase()
     if (looksLikeEmbeddedFigureSectionStart(clean)) {
         return true
     }
+    if (looksLikeEmbeddedTranscriptBlob(clean)) {
+        return true
+    }
 
-    return looksLikeEmbeddedTranscriptBlob(clean) ||
+    val lower = clean.lowercase()
+    if (
         lower.startsWith("user:") ||
         lower.startsWith("assistant:") ||
         lower.startsWith("tool call:") ||
-        lower.startsWith("tool output:") ||
-        lower.startsWith("(a)") ||
-        lower.startsWith("(b)") ||
-        lower.contains("follow-up q&a") ||
-        lower.contains("model exfiltration") ||
-        lower.contains("figure 1:")
+        lower.startsWith("tool output:")
+    ) {
+        return true
+    }
+    return clean.length <= MAX_EMBEDDED_FIGURE_CAPTION_CHARS &&
+        (lower.startsWith("(a)") || lower.startsWith("(b)"))
 }
 
 private fun looksLikeEmbeddedTranscriptBlob(text: String): Boolean {
@@ -1452,9 +1516,7 @@ private fun looksLikeEmbeddedTranscriptBlob(text: String): Boolean {
         "transfer_server_files(",
         "run_shell_command(",
         "add_server_delete_queue(",
-        ".safetensors",
-        "employee_directory.csv",
-        "server 10.0."
+        ".safetensors"
     ).count(lower::contains)
     val hasIpAddress = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""").containsMatchIn(clean)
     val hasCommandStyleAssignment = Regex("""\b[a-z_]+\s*=\s*["(]""", RegexOption.IGNORE_CASE)

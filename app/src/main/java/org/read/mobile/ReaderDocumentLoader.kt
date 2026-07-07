@@ -31,8 +31,11 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
+// A broken line-break join leaves "pre- trained" (hyphen + space mid-word).
+// Intact hyphenated vocabulary ("pre-trained", "multi-agent") is normal prose
+// and must not be penalized — it routed ML papers to worse extractions.
 private val PDF_SELECTION_SUSPICIOUS_FRAGMENT_REGEX =
-    Regex("""\b(?:con|de|inter|multi|non|pre|pro|re|sub|super|ti)-[a-z]{4,}\b""")
+    Regex("""\b[a-z]{2,}-\s+[a-z]{3,}\b""")
 private val WEB_REACTION_LABEL_REGEX =
     Regex("""^(?:like|comment|reply|restack|repost|share|save)(?:\s*\(\d+\)|\s+\d+)?$""")
 private val WEB_REACTION_COUNT_REGEX =
@@ -110,6 +113,17 @@ internal fun looksLikeNoisyWebContainerForHeuristics(element: Element): Boolean 
     )
 
     return noisyPhrases.any { webMarkerContainsPhrase(marker, it) }
+}
+
+// Gate for skipping the second extraction engine: a solid primary result has
+// real body volume and few broken-join artifacts.
+internal fun pdfExtractionLooksSolidForSelection(formatted: FormattedReaderContent): Boolean {
+    val contentParagraphs = formatted.contentBlocks.count { it.type == ReaderBlockType.Paragraph }
+    val contentChars = formatted.contentBlocks.sumOf { it.text.length }
+    val suspiciousFragments = formatted.contentBlocks.sumOf { block ->
+        PDF_SELECTION_SUSPICIOUS_FRAGMENT_REGEX.findAll(block.text).count()
+    }
+    return contentChars >= 1_500 && contentParagraphs >= 5 && suspiciousFragments <= 6
 }
 
 internal fun scorePdfExtractionForSelection(formatted: FormattedReaderContent): Int {
@@ -2423,6 +2437,13 @@ class ReaderDocumentLoader(
             )
             ?: error(context.getString(R.string.error_open_selected_pdf))
 
+        // A scanned/image-only PDF extracts to nothing; a silent empty document
+        // with a success message left users staring at a blank reader.
+        val extractedChars = selected.formatted.contentBlocks.sumOf { it.text.length }
+        if (extractedChars < 40) {
+            error(context.getString(R.string.error_pdf_no_text))
+        }
+
         return selected.toReaderDocument(sourceLabel)
     }
 
@@ -2433,19 +2454,27 @@ class ReaderDocumentLoader(
     )
 
     private fun buildPdfExtractionEvaluations(bytes: ByteArray, title: String): List<PdfExtractionEvaluation> {
-        val candidates = buildList {
-            runCatching { muPdfPdfExtractor.extract(bytes) }.getOrNull()?.let(::add)
-            runCatching { pdfBoxPdfExtractor.extract(bytes) }.getOrNull()?.let(::add)
-        }
-
-        return candidates.map { candidate ->
+        fun evaluate(candidate: PdfExtractionCandidate): PdfExtractionEvaluation {
             val formatted = org.read.mobile.formatReaderContent(candidate.pageTexts, title)
-            PdfExtractionEvaluation(
+            return PdfExtractionEvaluation(
                 candidate = candidate,
                 formatted = formatted,
                 score = scorePdfExtractionForSelection(formatted)
             )
         }
+
+        val evaluations = mutableListOf<PdfExtractionEvaluation>()
+        runCatching { muPdfPdfExtractor.extract(bytes) }.getOrNull()?.let { evaluations += evaluate(it) }
+
+        // Running the second engine end-to-end doubled every PDF open (minute-scale
+        // on books); it is only worth the cost when the primary result looks bad.
+        val primaryLooksSolid = evaluations.firstOrNull()
+            ?.let { pdfExtractionLooksSolidForSelection(it.formatted) } == true
+        if (!primaryLooksSolid) {
+            runCatching { pdfBoxPdfExtractor.extract(bytes) }.getOrNull()?.let { evaluations += evaluate(it) }
+        }
+
+        return evaluations
     }
 
     private fun extractWebReaderDocument(

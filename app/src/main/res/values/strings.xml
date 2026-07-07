@@ -56,6 +56,7 @@
     <string name="error_no_captured_text">No readable captured text was provided.</string>
     <string name="error_captured_text_not_cached">That captured text is no longer cached, so it cannot be reopened from history.</string>
     <string name="error_open_selected_pdf">Could not open the selected PDF file.</string>
+    <string name="error_pdf_no_text">No readable text found in this PDF — it may be a scanned document.</string>
     <string name="error_download_status">Download failed with status %1$d.</string>
     <string name="error_pdf_too_large">That PDF is too large to process on-device. Limit: %1$s.</string>
     <string name="error_summary_unavailable">The document could not be summarized with the current local model.</string>
