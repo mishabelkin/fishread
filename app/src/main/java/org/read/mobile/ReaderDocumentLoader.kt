@@ -558,13 +558,18 @@ private fun <T> hasSubstantialWebBodyAhead(
 ): Boolean {
     var bodyLikeBlocks = 0
     var inspected = 0
+    var previousText: String? = null
     for (i in fromIndex until blocks.size) {
         if (inspected >= 12) {
             break
         }
         inspected++
         val text = normalizeWebBlockTextForHeuristics(asReaderBlock(blocks[i]).text)
-        if (text.length < 100) {
+        // Recirculation decks (sentence-shaped card summaries) follow headline-
+        // shaped blocks; they must not count as continuing body.
+        val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
+        previousText = text
+        if (text.length < 100 || precededByHeadline) {
             continue
         }
         val endsLikeSentence = text.endsWith(".") || text.endsWith("!") ||

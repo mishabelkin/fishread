@@ -187,12 +187,22 @@ internal fun shouldAttemptAccessibilityAutoScroll(
         return false
     }
 
+    // Content sufficiency comes FIRST: a harvest that already holds an
+    // article's worth of body text never needs scrolling. The exposure-shape
+    // heuristic below is unreliable on Chrome (offscreen web nodes are often
+    // reported visible), and letting it force scrolling ignored captures with
+    // dozens of paragraphs already in hand.
+    val richHarvest = combinedChars >= 6_000 ||
+        (combinedBlockCount >= 12 && combinedChars >= 3_500)
+    if (richHarvest) {
+        return false
+    }
+
     if (!alreadyExposedEnough) {
         return true
     }
 
-    return looksLikeBrowserPackage(packageName) &&
-        (combinedBlockCount < 12 || combinedChars < 6_000)
+    return looksLikeBrowserPackage(packageName)
 }
 
 internal fun shouldUseExposedAccessibilityBlocks(
@@ -406,9 +416,14 @@ private fun sanitizeAccessibilityUrl(url: String): String {
 
 // Every plain getChild() is a binder round-trip; on a long article the tree has
 // thousands of nodes, so full walks cost seconds. Hybrid descendant prefetch
-// (API 33+) batches whole subtrees into single IPC calls.
-private fun AccessibilityNodeInfo.childWithPrefetch(index: Int): AccessibilityNodeInfo? {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+// (API 33+) batches whole subtrees into single IPC calls — but ONLY near the
+// traversal root: requesting it at every level re-prefetches overlapping
+// subtrees (O(n * depth) work, measured at multi-second walks on deep pages).
+// Deeper levels are served by the accessibility cache the prefetch populated.
+private const val PREFETCH_MAX_DEPTH = 1
+
+private fun AccessibilityNodeInfo.childWithPrefetch(index: Int, depth: Int = 0): AccessibilityNodeInfo? {
+    return if (depth <= PREFETCH_MAX_DEPTH && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         getChild(index, AccessibilityNodeInfo.FLAG_PREFETCH_DESCENDANTS_HYBRID)
     } else {
         getChild(index)
@@ -573,12 +588,18 @@ class ReadAccessibilityService : AccessibilityService() {
                 return
             }
 
+            val (cleanBodyBlocks, cleanBodyChars) = cleanedCaptureBodyStats(session)
             val shouldAutoScroll = shouldAttemptAccessibilityAutoScroll(
                 activePackageName = activePackageName,
                 hasScrollTarget = initialScrollTarget != null,
-                combinedBlockCount = windowSummary.combinedBlockCount,
-                combinedChars = windowSummary.combinedChars,
+                combinedBlockCount = cleanBodyBlocks,
+                combinedChars = cleanBodyChars,
                 alreadyExposedEnough = windowSummary.alreadyExposedEnough
+            )
+            Log.i(
+                LOG_TAG,
+                "Auto-scroll decision for $currentUrl: bodyBlocks=$cleanBodyBlocks, bodyChars=$cleanBodyChars, " +
+                    "rawBlocks=${session.blocks.size}, exposedEnough=${windowSummary.alreadyExposedEnough}, scroll=$shouldAutoScroll"
             )
             initialScrollTarget?.recycle()
             if (shouldAutoScroll) {
@@ -605,12 +626,18 @@ class ReadAccessibilityService : AccessibilityService() {
             return
         }
 
+        val (cleanBodyBlocks, cleanBodyChars) = cleanedCaptureBodyStats(session)
         val shouldAutoScroll = shouldAttemptAccessibilityAutoScroll(
             activePackageName = activePackageName,
             hasScrollTarget = initialScrollTarget != null,
-            combinedBlockCount = windowSummary.combinedBlockCount,
-            combinedChars = windowSummary.combinedChars,
+            combinedBlockCount = cleanBodyBlocks,
+            combinedChars = cleanBodyChars,
             alreadyExposedEnough = windowSummary.alreadyExposedEnough
+        )
+        Log.i(
+            LOG_TAG,
+            "Auto-scroll decision (no url): bodyBlocks=$cleanBodyBlocks, bodyChars=$cleanBodyChars, " +
+                "rawBlocks=${session.blocks.size}, exposedEnough=${windowSummary.alreadyExposedEnough}, scroll=$shouldAutoScroll"
         )
         initialScrollTarget?.recycle()
         if (shouldAutoScroll) {
@@ -754,9 +781,36 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private fun looksLikeCaptureTerminalFooter(text: String): Boolean {
         val lower = text.lowercase(Locale.US)
+        // End-of-document signatures only. The Celtra market-data widget is NOT
+        // one: WSJ renders it mid-article, so stopping on it truncated captures.
         return (lower.contains("copyright") && lower.contains("all rights reserved")) ||
-            lower.startsWith("a version of this article appears in print") ||
-            lower.contains("market data powered by celtra")
+            lower.startsWith("a version of this article appears in print")
+    }
+
+    // The raw harvest includes chrome and recirculation, which can inflate counts
+    // past the "enough content" floor while the article body is still partial.
+    // Count body-shaped blocks (paragraph-length, sentence-ending) directly:
+    // running the full trimmer here was wrong — its terminal stops could gut the
+    // stats on complete pages and force pointless scrolling everywhere.
+    private fun cleanedCaptureBodyStats(session: AccessibilityCaptureSession): Pair<Int, Int> {
+        var bodyBlockCount = 0
+        var bodyChars = 0
+        session.blocks.forEach { raw ->
+            val block = raw.trim()
+            if (block.length < 100) {
+                return@forEach
+            }
+            val last = block.lastOrNull()
+            val endsLikeSentence =
+                last == '.' || last == '!' || last == '?' || last == '”' || last == '"'
+            // Link-heavy pages (NYT) split paragraphs into fragments without
+            // terminal punctuation; long fragments are still body text.
+            if (endsLikeSentence || block.length >= 180) {
+                bodyBlockCount++
+                bodyChars += block.length
+            }
+        }
+        return bodyBlockCount to bodyChars
     }
 
     private fun stalledScrollLimitFor(session: AccessibilityCaptureSession): Int {
@@ -1016,7 +1070,7 @@ class ReadAccessibilityService : AccessibilityService() {
     private fun findBrowserCurrentUrl(root: AccessibilityNodeInfo): String? {
         val candidates = mutableListOf<AccessibilityUrlCandidate>()
 
-        fun visit(node: AccessibilityNodeInfo) {
+        fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
             val marker = buildString {
                 append(node.viewIdResourceName.orEmpty())
                 append(' ')
@@ -1065,9 +1119,9 @@ class ReadAccessibilityService : AccessibilityService() {
             }
 
             for (index in 0 until node.childCount) {
-                node.childWithPrefetch(index)?.let { child ->
+                node.childWithPrefetch(index, depth)?.let { child ->
                     try {
-                        visit(child)
+                        visit(child, depth + 1)
                     } finally {
                         child.recycle()
                     }
@@ -1083,7 +1137,7 @@ class ReadAccessibilityService : AccessibilityService() {
         var bestScore = Int.MIN_VALUE
         var bestSignature: String? = null
 
-        fun visit(node: AccessibilityNodeInfo) {
+        fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
             if (!node.isVisibleToUser) {
                 return
             }
@@ -1110,9 +1164,9 @@ class ReadAccessibilityService : AccessibilityService() {
             }
 
             for (index in 0 until node.childCount) {
-                node.childWithPrefetch(index)?.let { child ->
+                node.childWithPrefetch(index, depth)?.let { child ->
                     try {
-                        visit(child)
+                        visit(child, depth + 1)
                     } finally {
                         child.recycle()
                     }
@@ -1127,7 +1181,8 @@ class ReadAccessibilityService : AccessibilityService() {
     private fun collectCandidateBlocks(
         node: AccessibilityNodeInfo,
         output: MutableList<AccessibilityTextBlock>,
-        visibleOnly: Boolean
+        visibleOnly: Boolean,
+        depth: Int = 0
     ) {
         if (visibleOnly && !node.isVisibleToUser) {
             return
@@ -1154,8 +1209,8 @@ class ReadAccessibilityService : AccessibilityService() {
         }
 
         for (index in 0 until node.childCount) {
-            node.childWithPrefetch(index)?.let { child ->
-                collectCandidateBlocks(child, output, visibleOnly)
+            node.childWithPrefetch(index, depth)?.let { child ->
+                collectCandidateBlocks(child, output, visibleOnly, depth + 1)
                 child.recycle()
             }
         }
@@ -1253,7 +1308,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val normalizedNodeText = normalizeAccessibilityToken(nodeText)
         for (index in 0 until node.childCount) {
-            val child = node.childWithPrefetch(index) ?: continue
+            val child = node.getChild(index) ?: continue
             try {
                 val childCandidate = resolveAccessibilityNodeTextCandidate(
                     rawText = child.text?.toString(),
@@ -1497,16 +1552,40 @@ private fun looksLikeCaptionBeforeCreditLine(normalized: String): Boolean {
     return true
 }
 
+// Related-article cards are a headline followed by a sentence-shaped deck, so a
+// prose-looking block only counts as body when it is NOT preceded by a
+// headline-shaped block — otherwise recirculation decks rescue terminal markers
+// and junk leaks into the article.
+internal fun looksLikeHeadlineShapedBlock(text: String): Boolean {
+    val normalized = text.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
+    if (normalized.length !in 8..90) {
+        return false
+    }
+    val last = normalized.lastOrNull()
+    if (last == '.' || last == '!' || last == '?') {
+        return false
+    }
+    val tokens = normalized.split(' ').filter { it.isNotBlank() }
+    if (tokens.size !in 2..14) {
+        return false
+    }
+    val capitalized = tokens.count { it.firstOrNull()?.isUpperCase() == true }
+    return capitalized * 5 >= tokens.size * 3
+}
+
 private fun hasSubstantialBodyAhead(blocks: List<String>, fromIndex: Int): Boolean {
     var bodyLikeBlocks = 0
     var inspected = 0
+    var previousText: String? = null
     for (i in fromIndex until blocks.size) {
         if (inspected >= 12) {
             break
         }
         inspected++
         val normalized = blocks[i].replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
-        if (normalized.length < 100) {
+        val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
+        previousText = normalized
+        if (normalized.length < 100 || precededByHeadline) {
             continue
         }
         val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
@@ -1897,7 +1976,7 @@ private fun findBestScrollableNode(root: AccessibilityNodeInfo): AccessibilityNo
     var bestNode: AccessibilityNodeInfo? = null
     var bestScore = Double.NEGATIVE_INFINITY
 
-    fun visit(node: AccessibilityNodeInfo) {
+    fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
         if (!node.isVisibleToUser) {
             return
         }
@@ -1912,9 +1991,9 @@ private fun findBestScrollableNode(root: AccessibilityNodeInfo): AccessibilityNo
         }
 
         for (index in 0 until node.childCount) {
-            node.childWithPrefetch(index)?.let { child ->
+            node.childWithPrefetch(index, depth)?.let { child ->
                 try {
-                    visit(child)
+                    visit(child, depth + 1)
                 } finally {
                     child.recycle()
                 }

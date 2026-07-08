@@ -1115,6 +1115,39 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
+    fun trimBrowserFallbackBlocks_stopsAtEndCardDespiteRecirculationDecks() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "Tech Giants Reach Settlement Over AI Training Data",
+                "The reporting in this article lays out the sequence of decisions that led to the settlement over several months of negotiation, according to people familiar with the discussions who described the talks as unusually tense from the very beginning.",
+                "A second paragraph continues the article with additional detail about the terms of the agreement and the reaction from both sides of the case, including statements from the lead attorneys and two of the smaller plaintiffs.",
+                "The Global AI Race Coverage of advancements in artificial intelligence, selected by the editors GET WSJ'S AI NEWSLETTER",
+                "What Comes Next for the Chip Makers",
+                "A look at how the biggest manufacturers are responding to the new rules and what analysts expect from the next earnings cycle.",
+                "Inside the Battle Over AI Talent",
+                "Companies are paying record packages to recruit researchers, and the bidding war is reshaping career paths across the industry.",
+                "Market Data Powered by Celtra Copyright 2026 Dow Jones & Company, Inc. All Rights Reserved."
+            ),
+            sourceLabel = "https://www.wsj.com/tech/ai/settlement-story"
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("sequence of decisions that led to the settlement"))
+        assertTrue(joined.contains("second paragraph continues the article"))
+        assertFalse(joined.contains("GET WSJ'S AI NEWSLETTER"))
+        assertFalse(joined.contains("What Comes Next for the Chip Makers"))
+        assertFalse(joined.contains("bidding war is reshaping career paths"))
+    }
+
+    @Test
+    fun looksLikeHeadlineShapedBlock_matchesCardHeadlinesNotProse() {
+        assertTrue(looksLikeHeadlineShapedBlock("What Comes Next for the Chip Makers"))
+        assertTrue(looksLikeHeadlineShapedBlock("Inside the Battle Over AI Talent"))
+        assertFalse(looksLikeHeadlineShapedBlock("The settlement was announced on Tuesday afternoon."))
+        assertFalse(looksLikeHeadlineShapedBlock("and as the negotiations continued through the weekend the terms shifted"))
+    }
+
+    @Test
     fun trimBrowserFallbackBlocks_stripsWsjScrollAdMarkers() {
         val trimmed = trimBrowserFallbackBlocks(
             listOf(
