@@ -198,6 +198,27 @@ class ReaderDocumentLoaderHeuristicsTest {
         assertFalse(joined.contains("Lisbon"))
     }
 
+    // Articles often end with a single substantial paragraph after a
+    // mid-article card; the rescue must not require two continuing blocks.
+    @Test
+    fun cleanupExtractedWebBlocks_rescuesLoneFinalParagraphAfterMidArticleCard() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Paragraph, "The first paragraph of the story describes the scene at the courthouse in considerable detail for the reader."),
+            ReaderBlock(ReaderBlockType.Paragraph, "Comments"),
+            ReaderBlock(ReaderBlockType.Paragraph, "The final paragraph carries the conclusion of the investigation and explains why prosecutors ultimately decided against filing any further charges once the review ended.")
+        )
+
+        val cleaned = cleanupExtractedWebBlocksForHeuristics(
+            blocks = blocks,
+            titleText = "Sample title",
+            sourceLabel = "https://www.nytimes.com/2026/07/05/us/politics/example.html"
+        )
+
+        val joined = cleaned.joinToString("\n") { it.text }
+        assertTrue(joined.contains("final paragraph carries the conclusion"))
+        assertFalse(cleaned.any { it.text == "Comments" })
+    }
+
     @Test
     fun cleanupExtractedWebBlocks_mergesContinuationParagraphs() {
         val blocks = listOf(

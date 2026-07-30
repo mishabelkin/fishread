@@ -823,6 +823,25 @@ class ReadAccessibilityServiceTest {
         assertFalse(joined.contains("footer-adjacent duplicate"))
     }
 
+    // Mirrors the DOM-cleanup rescue: one long closing paragraph after a
+    // rescuable footer-token cluster must survive the trim.
+    @Test
+    fun trimBrowserFallbackBlocks_rescuesLoneFinalParagraphAfterMidArticleFooterCluster() {
+        val trimmed = trimBrowserFallbackBlocks(
+            listOf(
+                "A Useful Article About Research Funding",
+                "The first article paragraph explains the central dispute with enough sentence-like detail to count as real body text.",
+                "Contact Us Site Map Subscriptions Canada SKIP ADVERTISEMENT",
+                "The lone closing paragraph resolves the dispute and records what the agency agreed to change, which is exactly the kind of ending a reader would miss if it were dropped."
+            )
+        )
+
+        val joined = trimmed.joinToString("\n")
+        assertTrue(joined.contains("first article paragraph"))
+        assertTrue(joined.contains("lone closing paragraph resolves the dispute"))
+        assertFalse(joined.contains("Contact Us"))
+    }
+
     @Test
     fun trimBrowserFallbackBlocks_skipsSubstackAuthorAndRecommendationChrome() {
         val trimmed = trimBrowserFallbackBlocks(

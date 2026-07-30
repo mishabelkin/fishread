@@ -6596,16 +6596,16 @@ private class PdfTtsController(context: android.content.Context) {
                 runCatching {
                     currentEngineLabel = resolveTtsEngineLabel(engine.defaultEngine)
                     engine.setLanguage(java.util.Locale.getDefault())
+                    val defaultLocale = java.util.Locale.getDefault()
                     val voices = engine.voices.orEmpty()
                         .filterNot { it.isNetworkConnectionRequired }
                         .sortedWith(
                             compareBy(
-                                { voice ->
-                                    voiceSortBucket(voice)
-                                },
-                                { it.locale?.displayName.orEmpty() },
-                                { it.name }
-                            )
+                                speechVoiceComparatorForHeuristics(
+                                    defaultLanguage = defaultLocale.language,
+                                    defaultCountry = defaultLocale.country
+                                )
+                            ) { it.toSpeechVoiceRankingInput() }
                         )
                         .map { it.toSpeechVoiceOption() }
                     availableVoices = voices
@@ -6647,16 +6647,6 @@ private class PdfTtsController(context: android.content.Context) {
         }.getOrElse { normalizedPackage }
     }
 
-    private fun voiceSortBucket(voice: android.speech.tts.Voice): Int {
-        val locale = voice.locale ?: return 3
-        val language = locale.language.orEmpty().lowercase()
-        val country = locale.country.orEmpty().uppercase()
-        return when {
-            language == "en" && country == "US" -> 0
-            language == "en" -> 1
-            else -> 2
-        }
-    }
 }
 
 private fun openSpeechSettings(context: android.content.Context) {

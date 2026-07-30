@@ -278,4 +278,33 @@ class BrowserOpenFallbackTest {
 
         assertFalse(shouldPreferBrowserFallbackDocument(remoteDocument, fallback))
     }
+
+    @Test
+    fun remoteOpenBudget_shortensOnlyWhenAFullArticleSizedCaptureIsInHand() {
+        val richCapture = BrowserOpenFallbackCapture(
+            text = (1..35).joinToString("\n\n") { index ->
+                "Paragraph $index of the harvested article walks through the reporting in " +
+                    "detail, quoting officials and documents so the capture reads like the " +
+                    "full story rather than a first-screen stub."
+            },
+            title = "Full Harvest",
+            sourceLabel = "https://example.com/article"
+        )
+        val thinCapture = BrowserOpenFallbackCapture(
+            text = "Sample Article Title\n\nA concise subtitle about the piece.\n\nAPR 23, 2026",
+            title = "Sample Article Title",
+            sourceLabel = "https://example.com/article"
+        )
+
+        val richBudget = remoteOpenBudgetMillisForHeuristics(richCapture)
+        val thinBudget = remoteOpenBudgetMillisForHeuristics(thinCapture)
+        val noFallbackBudget = remoteOpenBudgetMillisForHeuristics(null)
+
+        assertTrue(richCapture.text.length >= 6_000)
+        assertTrue(richBudget < thinBudget)
+        assertEquals(thinBudget, noFallbackBudget)
+        // Even the shortened budget must leave room for the challenge->WebView
+        // path (~12s Jsoup + settle) on sites the capture cannot replace.
+        assertTrue(richBudget >= 15_000L)
+    }
 }

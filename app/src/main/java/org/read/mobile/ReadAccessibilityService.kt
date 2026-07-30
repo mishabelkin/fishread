@@ -1583,6 +1583,12 @@ private fun hasSubstantialBodyAhead(blocks: List<String>, fromIndex: Int): Boole
         }
         inspected++
         val normalized = blocks[i].replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
+        // A hard copyright footer ends the article unconditionally; blocks
+        // beyond it are recirculation repeats, never continuing body.
+        val lowerText = normalized.lowercase(Locale.US)
+        if (lowerText.contains("copyright") && lowerText.contains("all rights reserved")) {
+            break
+        }
         val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
         previousText = normalized
         if (normalized.length < 100 || precededByHeadline) {
@@ -1591,6 +1597,13 @@ private fun hasSubstantialBodyAhead(blocks: List<String>, fromIndex: Int): Boole
         val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
             normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
         if (endsLikeSentence) {
+            // One long prose paragraph is decisive (mirrors the DOM cleanup
+            // lookahead): a lone final paragraph after a mid-article card must
+            // not be discarded, while short card summaries still need a second
+            // confirming block.
+            if (normalized.length >= 160) {
+                return true
+            }
             bodyLikeBlocks++
             if (bodyLikeBlocks >= 2) {
                 return true

@@ -565,6 +565,12 @@ private fun <T> hasSubstantialWebBodyAhead(
         }
         inspected++
         val text = normalizeWebBlockTextForHeuristics(asReaderBlock(blocks[i]).text)
+        // A hard copyright footer ends the article unconditionally; blocks
+        // beyond it are recirculation repeats, never continuing body.
+        val lowerText = text.lowercase(Locale.US)
+        if (lowerText.contains("copyright") && lowerText.contains("all rights reserved")) {
+            break
+        }
         // Recirculation decks (sentence-shaped card summaries) follow headline-
         // shaped blocks; they must not count as continuing body.
         val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
@@ -575,6 +581,14 @@ private fun <T> hasSubstantialWebBodyAhead(
         val endsLikeSentence = text.endsWith(".") || text.endsWith("!") ||
             text.endsWith("?") || text.endsWith("”") || text.endsWith("\"")
         if (endsLikeSentence) {
+            // One long prose paragraph is decisive: articles often end with a
+            // single substantial paragraph after a mid-article card, and the
+            // two-block minimum was silently discarding it. Shorter sentence-
+            // shaped blocks still need a second confirmation so a lone card
+            // summary cannot trigger a rescue.
+            if (text.length >= 160) {
+                return true
+            }
             bodyLikeBlocks++
             if (bodyLikeBlocks >= 2) {
                 return true
@@ -2179,7 +2193,10 @@ class ReaderDocumentLoader(
                     )
                 }
 
-                val html = readHttpResponseText(connection.inputStream).orEmpty()
+                val html = readHttpResponseBodyText(connection.inputStream)
+                if (html.isBlank()) {
+                    error(context.getString(R.string.error_unable_to_open_url))
+                }
                 if (looksLikeBrowserChallengeHtml(html)) {
                     return handleBrowserChallengeResponse(currentUrl)
                 }
@@ -2257,7 +2274,9 @@ class ReaderDocumentLoader(
                     htmlRef.compareAndSet(null, decodedHtml)
                 }
                 latch.countDown()
-                webView.destroy()
+                // getAndSet keeps destroy exactly-once against the waiting
+                // thread's timeout/interrupt cleanup.
+                webViewRef.getAndSet(null)?.destroy()
             }
 
             fun finishWithError(error: Throwable) {
@@ -2266,7 +2285,7 @@ class ReaderDocumentLoader(
                 }
                 errorRef.compareAndSet(null, error)
                 latch.countDown()
-                webView.destroy()
+                webViewRef.getAndSet(null)?.destroy()
             }
 
             webView.webViewClient = object : WebViewClient() {
@@ -2277,6 +2296,12 @@ class ReaderDocumentLoader(
 
                 override fun onPageFinished(view: WebView, url: String) {
                     super.onPageFinished(view, url)
+                    // The waiting thread nulls the ref when it times out or is
+                    // interrupted; a late finish (or delayed challenge re-poll)
+                    // must not touch the destroyed WebView.
+                    if (webViewRef.get() == null) {
+                        return
+                    }
                     finalUrlRef.set(url)
                     if (resolved || htmlCaptureInFlight) {
                         return
@@ -2356,7 +2381,17 @@ class ReaderDocumentLoader(
             )
         }
 
-        if (!latch.await(WEBVIEW_FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+        val completedInTime = try {
+            latch.await(WEBVIEW_FETCH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (interrupted: InterruptedException) {
+            // The caller's overall open budget interrupts this thread; release
+            // the WebView instead of leaving it loading in the background.
+            Handler(Looper.getMainLooper()).post {
+                webViewRef.getAndSet(null)?.destroy()
+            }
+            throw IOException(context.getString(R.string.error_remote_open_timed_out), interrupted)
+        }
+        if (!completedInTime) {
             Handler(Looper.getMainLooper()).post {
                 webViewRef.getAndSet(null)?.destroy()
             }
@@ -2414,10 +2449,19 @@ class ReaderDocumentLoader(
         return fingerprint.contains("robolectric") || model.contains("robolectric")
     }
 
+    // Best-effort read used for challenge sniffing on error streams: null on
+    // any failure is fine there.
     private fun readHttpResponseText(stream: java.io.InputStream?): String? {
         return runCatching {
             stream?.bufferedReader(StandardCharsets.UTF_8)?.use { it.readText() }
         }.getOrNull()
+    }
+
+    // Body read for the real page: a mid-stream failure must surface as an
+    // error so the caller's retry/fallback ladder runs — swallowing it would
+    // silently turn a flaky connection into an empty "document".
+    private fun readHttpResponseBodyText(stream: java.io.InputStream): String {
+        return stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
     }
 
     private fun decodeJavascriptValue(value: String?): String? {

@@ -316,4 +316,67 @@ class ReaderPlaybackTest {
         assertTrue(shouldRetrySpeechStartupForHeuristics(hasRetriedSpeechStart = false))
         assertFalse(shouldRetrySpeechStartupForHeuristics(hasRetriedSpeechStart = true))
     }
+
+    // The stale isSpeaking flag from the PREVIOUS utterance must never veto
+    // recovery: the queued-transition stall (previous segment done, queued next
+    // never started) was exactly the state that left the play button stuck.
+    @Test
+    fun shouldRecoverSilentSpeechStart_recoversAStalledQueuedUtterance() {
+        assertTrue(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = "pdf_segment_7_12",
+                currentUtteranceId = null,
+                queuedHeadUtteranceId = "pdf_segment_7_12",
+                playerIsPlaying = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldRecoverSilentSpeechStart_recoversAnActiveUtteranceThatNeverStarted() {
+        assertTrue(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = "pdf_segment_3_4",
+                currentUtteranceId = "pdf_segment_3_4",
+                queuedHeadUtteranceId = null,
+                playerIsPlaying = true
+            )
+        )
+    }
+
+    @Test
+    fun shouldRecoverSilentSpeechStart_ignoresMismatchedOrPausedStates() {
+        assertFalse(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = "pdf_segment_1_1",
+                currentUtteranceId = "pdf_segment_2_2",
+                queuedHeadUtteranceId = null,
+                playerIsPlaying = true
+            )
+        )
+        assertFalse(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = "pdf_segment_1_1",
+                currentUtteranceId = null,
+                queuedHeadUtteranceId = "pdf_segment_2_2",
+                playerIsPlaying = true
+            )
+        )
+        assertFalse(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = "pdf_segment_1_1",
+                currentUtteranceId = "pdf_segment_1_1",
+                queuedHeadUtteranceId = null,
+                playerIsPlaying = false
+            )
+        )
+        assertFalse(
+            shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = null,
+                currentUtteranceId = null,
+                queuedHeadUtteranceId = "pdf_segment_1_1",
+                playerIsPlaying = true
+            )
+        )
+    }
 }

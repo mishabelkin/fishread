@@ -114,6 +114,39 @@ class ArticleChromeClassifierTest {
     }
 
     @Test
+    fun classifyArticleChromeBlock_keepsProseMentioningAdTechVendorTokens() {
+        val doubleclickProse = classifyArticleChromeBlock(
+            text = "Google acquired DoubleClick in 2008 and folded it into its advertising stack.",
+            blockType = ReaderBlockType.Paragraph,
+            bodyStarted = true,
+            source = ArticleChromeSource.ACCESSIBILITY
+        )
+        val cookiePolicyProse = classifyArticleChromeBlock(
+            text = "Regulators asked the company to rewrite its cookie policy in plain language.",
+            blockType = ReaderBlockType.Paragraph,
+            bodyStarted = true,
+            source = ArticleChromeSource.ACCESSIBILITY
+        )
+
+        assertEquals(ArticleChromeDecisionType.KEEP_ARTICLE, doubleclickProse.type)
+        assertEquals(ArticleChromeDecisionType.KEEP_ARTICLE, cookiePolicyProse.type)
+    }
+
+    @Test
+    fun classifyArticleChromeBlock_stillDropsAdFrameLabelRuns() {
+        // The exact reason (inline label vs unsafe junk) is precedence detail;
+        // the invariant is that a vendor label run never survives as article.
+        val decision = classifyArticleChromeBlock(
+            text = "Powered by Celtra",
+            blockType = ReaderBlockType.Paragraph,
+            bodyStarted = true,
+            source = ArticleChromeSource.ACCESSIBILITY
+        )
+
+        assertTrue(decision.type != ArticleChromeDecisionType.KEEP_ARTICLE)
+    }
+
+    @Test
     fun stripInlineArticleChromeFragments_removesWsjInlineWidgetsOnWsjSources() {
         val stripped = stripInlineArticleChromeFragments(
             "The discussions between Anthropic and the White House are meant to address the risks and have served as an Utility Bar attempt to repair the relationship.",

@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.speech.tts.TextToSpeech
+import android.util.Log
 import android.speech.tts.UtteranceProgressListener
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
@@ -49,6 +50,27 @@ internal fun isActivePlaybackUtteranceForHeuristics(
 
 internal fun shouldRetrySpeechStartupForHeuristics(hasRetriedSpeechStart: Boolean): Boolean {
     return !hasRetriedSpeechStart
+}
+
+// The store's isSpeaking flag is deliberately NOT an input here: between queued
+// utterances (and across seeks and segment advances) it stays true from the
+// PREVIOUS utterance for highlight continuity, and onStart for the expected
+// utterance cancels the watchdog before it can fire. A firing watchdog whose id
+// still matches therefore always means the expected utterance never began, no
+// matter what the stale flag says.
+internal fun shouldRecoverSilentSpeechStartForHeuristics(
+    expectedUtteranceId: String?,
+    currentUtteranceId: String?,
+    queuedHeadUtteranceId: String?,
+    playerIsPlaying: Boolean
+): Boolean {
+    if (expectedUtteranceId == null || !playerIsPlaying) {
+        return false
+    }
+    if (isActivePlaybackUtteranceForHeuristics(expectedUtteranceId, currentUtteranceId)) {
+        return true
+    }
+    return currentUtteranceId == null && queuedHeadUtteranceId == expectedUtteranceId
 }
 
 class ReaderPlaybackService : MediaSessionService() {
@@ -115,6 +137,7 @@ class ReaderPlaybackService : MediaSessionService() {
     private var hasRetriedSpeechStart = false
     private var hasSoftRetriedSpeechStart = false
     private var engineFreshlyInitialized = false
+    private var ttsInitFailed = false
     private var utteranceSerial = 0L
     private val speechQueue = ArrayDeque<QueuedUtterance>()
     private var loadedDocumentId: String? = null
@@ -148,18 +171,31 @@ class ReaderPlaybackService : MediaSessionService() {
     }
     private val speechStartWatchdogRunnable = Runnable {
         val expectedUtteranceId = speechStartWatchdogUtteranceId ?: return@Runnable
-        val matchesActiveUtterance =
-            isActivePlaybackUtteranceForHeuristics(expectedUtteranceId, currentUtteranceId)
-        val matchesQueuedHead = currentUtteranceId == null &&
-            speechQueue.firstOrNull()?.utteranceId == expectedUtteranceId
-        if (!matchesActiveUtterance && !matchesQueuedHead) {
+        val queuedHead = speechQueue.firstOrNull()
+        if (!shouldRecoverSilentSpeechStartForHeuristics(
+                expectedUtteranceId = expectedUtteranceId,
+                currentUtteranceId = currentUtteranceId,
+                queuedHeadUtteranceId = queuedHead?.utteranceId,
+                playerIsPlaying = player?.isPlaying == true
+            )
+        ) {
             return@Runnable
         }
 
-        if (player?.isPlaying != true || ReaderPlaybackStore.uiState.value.isSpeaking) {
-            return@Runnable
+        if (currentUtteranceId == null && queuedHead != null) {
+            // Resume from the queued segment that never started, not the one
+            // that already finished before it.
+            while (ReaderPlaybackStore.uiState.value.currentSegmentIndex < queuedHead.segmentIndex) {
+                if (!ReaderPlaybackStore.advanceToNextSegment()) {
+                    break
+                }
+            }
         }
-
+        Log.w(
+            TAG,
+            "Speech start watchdog fired for $expectedUtteranceId " +
+                "(queuedHead=${queuedHead?.utteranceId})"
+        )
         recoverFromSpeechStartupFailure("Read aloud could not start.")
     }
 
@@ -442,6 +478,8 @@ class ReaderPlaybackService : MediaSessionService() {
             mainHandler.post {
                 val engine = tts
                 if (status != TextToSpeech.SUCCESS || engine == null) {
+                    Log.e(TAG, "TTS engine bind failed (status=$status)")
+                    ttsInitFailed = true
                     cancelDelayedNotReadyStatus()
                     ReaderPlaybackStore.markReady(false)
                     ReaderPlaybackStore.setStatus("Text-to-speech initialization failed.")
@@ -453,6 +491,11 @@ class ReaderPlaybackService : MediaSessionService() {
                     languageStatus == TextToSpeech.LANG_MISSING_DATA ||
                     languageStatus == TextToSpeech.LANG_NOT_SUPPORTED
                 ) {
+                    Log.e(TAG, "TTS language unavailable (status=$languageStatus)")
+                    // Voice data can appear later (user installs it, engine
+                    // finishes updating); flag the failure so a play tap
+                    // retries the bind instead of staying dead until restart.
+                    ttsInitFailed = true
                     cancelDelayedNotReadyStatus()
                     ReaderPlaybackStore.markReady(false)
                     ReaderPlaybackStore.setStatus("This device needs a text-to-speech voice installed.")
@@ -566,6 +609,8 @@ class ReaderPlaybackService : MediaSessionService() {
                     }
                 })
 
+                Log.i(TAG, "TTS engine ready")
+                ttsInitFailed = false
                 ReaderPlaybackStore.markReady(true)
                 cancelDelayedNotReadyStatus()
                 // The first utterance after an engine bind is the slowest (voice data
@@ -585,10 +630,19 @@ class ReaderPlaybackService : MediaSessionService() {
         ensureForegroundNotification()
         if (resetSpeechStartupRetry) {
             hasRetriedSpeechStart = false
+            hasSoftRetriedSpeechStart = false
         }
         ensurePreparedPlayer()
         if (!ReaderPlaybackStore.uiState.value.isReady) {
             pendingPlayAfterInit = true
+            if (ttsInitFailed) {
+                // A failed engine bind never retries on its own (its init callback
+                // has already run); each explicit play tap gets one fresh attempt.
+                Log.i(TAG, "Play requested after failed TTS init; retrying engine bind")
+                ttsInitFailed = false
+                resetTtsEngine()
+                initializeTts()
+            }
             scheduleDelayedNotReadyStatus()
             return
         }
@@ -759,6 +813,11 @@ class ReaderPlaybackService : MediaSessionService() {
     }
 
     private fun recoverFromSpeechStartupFailure(statusMessage: String) {
+        Log.w(
+            TAG,
+            "Speech startup recovery (softRetried=$hasSoftRetriedSpeechStart, " +
+                "engineRetried=$hasRetriedSpeechStart): $statusMessage"
+        )
         cancelDelayedNotReadyStatus()
         cancelSpeechStartWatchdog()
         clearPendingRangeUpdate()
@@ -870,6 +929,7 @@ class ReaderPlaybackService : MediaSessionService() {
         val targetName = preferredVoiceName?.takeIf { it.isNotBlank() }
         if (targetName == null) {
             ttsEngine.setLanguage(java.util.Locale.getDefault())
+            applyBestQualityDefaultVoice(ttsEngine)
             return
         }
 
@@ -883,6 +943,34 @@ class ReaderPlaybackService : MediaSessionService() {
         val result = ttsEngine.setVoice(voice)
         if (result == TextToSpeech.ERROR) {
             ReaderPlaybackStore.setStatus(getString(R.string.message_voice_not_available))
+        }
+    }
+
+    // With no pinned voice, upgrade from the engine's default to its best local
+    // voice for the device language: engine defaults are frequently the oldest,
+    // most robotic variant even when far better voices are installed.
+    private fun applyBestQualityDefaultVoice(ttsEngine: TextToSpeech) {
+        val voices = runCatching { ttsEngine.voices }.getOrNull().orEmpty()
+        if (voices.isEmpty()) {
+            return
+        }
+        val defaultLocale = java.util.Locale.getDefault()
+        val bestVoiceName = pickBestQualityVoiceNameForHeuristics(
+            voices = voices.map { it.toSpeechVoiceRankingInput() },
+            defaultLanguage = defaultLocale.language,
+            defaultCountry = defaultLocale.country
+        ) ?: return
+        val bestVoice = voices.firstOrNull { it.name == bestVoiceName } ?: return
+        // setLanguage above already applied the engine default; capture it so the
+        // log shows what automatic mode upgraded from.
+        val engineDefaultVoice = runCatching { ttsEngine.voice }.getOrNull()
+        if (ttsEngine.setVoice(bestVoice) == TextToSpeech.SUCCESS) {
+            Log.i(
+                TAG,
+                "Auto-selected best quality voice: ${bestVoice.name} (quality=${bestVoice.quality}) " +
+                    "replacing engine default ${engineDefaultVoice?.name} " +
+                    "(quality=${engineDefaultVoice?.quality ?: -1})"
+            )
         }
     }
 
@@ -1022,6 +1110,7 @@ class ReaderPlaybackService : MediaSessionService() {
     )
 
     companion object {
+        private const val TAG = "ReadPlayback"
         private const val NOTIFICATION_CHANNEL_ID = "turing_pdf_playback"
         private const val NOTIFICATION_ID = 4101
         private const val ACTION_PLAY = "org.read.mobile.action.PLAY"

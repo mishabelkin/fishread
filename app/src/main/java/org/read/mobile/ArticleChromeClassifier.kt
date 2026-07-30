@@ -581,6 +581,16 @@ private fun articleChromeUnsafeJunkReason(normalized: String): String? {
         return null
     }
 
+    // Structural guard: ad-frame/vendor fragments are label runs. Body prose
+    // that merely mentions these tokens ("Google acquired DoubleClick in
+    // 2008.") ends like a sentence and must never match.
+    if (
+        normalized.endsWith(".") || normalized.endsWith("!") ||
+        normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
+    ) {
+        return null
+    }
+
     val lower = normalized.lowercase(Locale.US)
     val unsafeFragments = listOf(
         "safeframe",

@@ -38,7 +38,7 @@
     <string name="message_cache_cleared">Cleared %1$d cached document(s), freeing %2$s.</string>
     <string name="message_cache_already_empty">Cache is already empty.</string>
     <string name="message_voice_selected">Voice updated.</string>
-    <string name="message_voice_default_selected">Using the system default voice.</string>
+    <string name="message_voice_default_selected">Choosing the best available voice automatically.</string>
     <string name="message_voice_not_available">That voice is not available on this device.</string>
     <string name="message_cleanup_model_folder_selected">Using shared model folder: %1$s.</string>
     <string name="message_cleanup_model_folder_refreshed">Refreshed shared model folder: %1$s.</string>
@@ -52,6 +52,7 @@
     <string name="error_paste_url_first">Paste a PDF or article URL first.</string>
     <string name="error_only_http_https_urls">Only http:// and https:// URLs are supported.</string>
     <string name="error_unable_to_open_url">Unable to open that PDF or article URL.</string>
+    <string name="error_remote_open_timed_out">The site took too long to respond.</string>
     <string name="error_unable_to_read_pdf">Unable to read that PDF file.</string>
     <string name="error_no_captured_text">No readable captured text was provided.</string>
     <string name="error_captured_text_not_cached">That captured text is no longer cached, so it cannot be reopened from history.</string>
@@ -291,8 +292,8 @@
     <string name="options_voice_title">Voice</string>
     <string name="options_voice_engine_title">Engine</string>
     <string name="options_voice_engine_unknown">Engine not detected.</string>
-    <string name="options_voice_default">System default voice</string>
-    <string name="options_voice_default_detail">Use the phone’s default voice.</string>
+    <string name="options_voice_default">Automatic (best quality)</string>
+    <string name="options_voice_default_detail">Picks the highest-quality offline voice installed on this phone.</string>
     <string name="options_voice_choose">Choose voice</string>
     <string name="options_voice_picker_title">Choose a voice</string>
     <string name="options_open_system_speech">Change engine</string>

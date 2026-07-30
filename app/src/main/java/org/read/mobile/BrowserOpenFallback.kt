@@ -96,6 +96,28 @@ internal fun isSubstantiveBrowserOpenFallbackCapture(
     return scoreBrowserOpenFallbackCapture(capture).isSubstantive
 }
 
+// Overall wall-clock budget for a remote open. The per-stage network timeouts do
+// not bound the total (HttpURLConnection's timeout is per-read, so a server that
+// drips bytes can stall the chain indefinitely); the budget converts any stall
+// into the normal failure ladder. When a full-article-sized browser capture is
+// already in hand, waiting longer only delays a good open.
+private const val REMOTE_OPEN_BUDGET_MS = 45_000L
+private const val REMOTE_OPEN_BUDGET_WITH_RICH_FALLBACK_MS = 18_000L
+private const val RICH_FALLBACK_CAPTURE_MIN_CHARS = 6_000
+
+internal fun remoteOpenBudgetMillisForHeuristics(
+    fallbackCapture: BrowserOpenFallbackCapture?
+): Long {
+    val fallback = fallbackCapture ?: return REMOTE_OPEN_BUDGET_MS
+    val richFallback = fallback.text.length >= RICH_FALLBACK_CAPTURE_MIN_CHARS &&
+        isSubstantiveBrowserOpenFallbackCapture(fallback)
+    return if (richFallback) {
+        REMOTE_OPEN_BUDGET_WITH_RICH_FALLBACK_MS
+    } else {
+        REMOTE_OPEN_BUDGET_MS
+    }
+}
+
 // A cached WEB document this small is almost certainly a truncated first-screen
 // capture (title + credit + dek + lede), not a real article. Callers re-extract
 // when they can and use it only as an offline last resort.
