@@ -109,9 +109,14 @@ private val NYT_INLINE_FRAGMENT_PATTERNS = listOf(
 // (newsletter/series cards, floating "Comments" chips, coverage hubs, stray
 // footer menus). Consumers rescue these with a body-ahead lookahead; only a
 // genuine article end — nothing but recirculation/footer after — still stops.
+// Only phrases that announce a real comment section ("Discussion about this
+// post", "Comment by …") and print/copyright footers remain hard stops.
 internal val ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS = setOf(
     "wsj-newsletter-tail",
     "footer-token-cluster",
+    "footer-tail",
+    "navigation-tail",
+    "terminal-heading",
     "comments-label",
     "nyt-coverage-hub-tail",
     "nyt-recirculation-tail"
@@ -125,6 +130,71 @@ private fun isWsjSourceLabel(sourceLabel: String?): Boolean {
 private fun isNytSourceLabel(sourceLabel: String?): Boolean {
     val lower = sourceLabel?.lowercase(Locale.US) ?: return false
     return lower.contains("nytimes.com") || lower.contains("nyti.ms")
+}
+
+// Interface labels and footer menus do not end like sentences; prose does.
+internal fun endsLikeWebSentence(text: String): Boolean {
+    val last = text.trimEnd().lastOrNull() ?: return false
+    return last == '.' || last == '!' || last == '?' || last == '”' || last == '"' ||
+        last == '’' || last == '\'' || last == '…'
+}
+
+// Related-article cards are commonly a headline followed by a sentence-shaped
+// deck. Keeping this structural check beside the chrome classifier ensures the
+// DOM and accessibility pipelines make the same continuation decision.
+internal fun looksLikeHeadlineShapedBlock(text: String): Boolean {
+    val normalized = normalizeWebBlockTextForHeuristics(text)
+    if (normalized.length !in 8..90) {
+        return false
+    }
+    val last = normalized.lastOrNull()
+    if (last == '.' || last == '!' || last == '?') {
+        return false
+    }
+    val tokens = normalized.split(' ').filter { it.isNotBlank() }
+    if (tokens.size !in 2..14) {
+        return false
+    }
+    val capitalized = tokens.count { it.firstOrNull()?.isUpperCase() == true }
+    return capitalized * 5 >= tokens.size * 3
+}
+
+internal fun <T> hasSubstantialArticleBodyAhead(
+    blocks: List<T>,
+    fromIndex: Int,
+    asReaderBlock: (T) -> ReaderBlock
+): Boolean {
+    var bodyLikeBlocks = 0
+    var previousText: String? = null
+    blocks.asSequence()
+        .drop(fromIndex)
+        .take(ARTICLE_BODY_LOOKAHEAD_LIMIT)
+        .forEach { block ->
+            val text = normalizeWebBlockTextForHeuristics(asReaderBlock(block).text)
+            val lowerText = text.lowercase(Locale.US)
+            if (lowerText.contains("copyright") && lowerText.contains("all rights reserved")) {
+                return false
+            }
+
+            val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
+            previousText = text
+            if (text.length < ARTICLE_BODY_MIN_CHARS || precededByHeadline) {
+                return@forEach
+            }
+
+            val endsLikeSentence = text.endsWith(".") || text.endsWith("!") ||
+                text.endsWith("?") || text.endsWith("”") || text.endsWith("\"")
+            if (endsLikeSentence) {
+                if (text.length >= ARTICLE_BODY_DECISIVE_CHARS) {
+                    return true
+                }
+                bodyLikeBlocks++
+                if (bodyLikeBlocks >= ARTICLE_BODY_CONFIRMING_BLOCKS) {
+                    return true
+                }
+            }
+        }
+    return false
 }
 
 internal fun classifyArticleChromeBlock(
@@ -451,7 +521,12 @@ private fun articleChromeTerminalTailReason(
         val mentionsCopyright = lower.contains("copyright") || normalized.contains("©")
         if (
             lower.startsWith("market data powered by celtra") ||
-            (mentionsCopyright && (lower.contains("all rights reserved") || lower.contains("dow jones & company")))
+            (
+                mentionsCopyright && (
+                    lower.contains("all rights reserved") ||
+                        (isWsjSourceLabel(sourceLabel) && lower.contains("dow jones & company"))
+                    )
+                )
         ) {
             return "copyright-footer"
         }
@@ -475,26 +550,30 @@ private fun articleChromeTerminalTailReason(
     val terminalExact = setOf(
         "discussion about this post",
         "join the discussion",
-        "start the conversation",
-        "further reading",
-        "subscriptions"
+        "start the conversation"
     )
     if (lower in terminalExact) {
         return "discussion-tail"
     }
 
-    val terminalPrefixes = listOf(
-        "contact us",
-        "site map",
-        "site index",
-        "site information",
-        "skip advertisement",
-        "see more on:",
-        "t brand studio",
-        "nytco",
-        "market data powered by celtra"
-    )
-    if (terminalPrefixes.any { lower == it || lower.startsWith(it) }) {
+    // Also used as ordinary subheads ("Subscriptions" in an earnings story),
+    // so these are rescuable when prose follows.
+    if (lower == "further reading" || lower == "subscriptions") {
+        return "navigation-tail"
+    }
+
+    // Footer menus are label runs; a sentence mentioning "contact us" or a
+    // company's "privacy policy and terms of service" is prose.
+    val proseSentence = normalized.length > 40 && endsLikeWebSentence(normalized)
+
+    val terminalPrefixes = buildList {
+        addAll(listOf("contact us", "site map", "site index", "site information", "skip advertisement"))
+        add("market data powered by celtra")
+        if (isNytSourceLabel(sourceLabel)) {
+            addAll(listOf("see more on:", "t brand studio", "nytco"))
+        }
+    }
+    if (!proseSentence && terminalPrefixes.any { lower == it || lower.startsWith(it) }) {
         return "footer-tail"
     }
 
@@ -506,7 +585,7 @@ private fun articleChromeTerminalTailReason(
         "privacy policy",
         "terms of service"
     )
-    if (footerTokens.count { lower.contains(it) } >= 2) {
+    if (!proseSentence && footerTokens.count { lower.contains(it) } >= 2) {
         return "footer-token-cluster"
     }
 
@@ -638,6 +717,11 @@ private fun looksLikeWsjUtilityChrome(text: String): Boolean {
     )
     return widgetTokens.count { lower.contains(it) } >= 2
 }
+
+private const val ARTICLE_BODY_LOOKAHEAD_LIMIT = 12
+private const val ARTICLE_BODY_MIN_CHARS = 100
+private const val ARTICLE_BODY_DECISIVE_CHARS = 160
+private const val ARTICLE_BODY_CONFIRMING_BLOCKS = 2
 
 // A block that IS a photo credit and nothing else ("Doug Mills/The New York Times",
 // "DENIS BALIBOUSE/REUTERS", "Credit...Getty Images"). Used by the capture trimmer

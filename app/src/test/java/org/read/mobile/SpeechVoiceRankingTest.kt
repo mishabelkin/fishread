@@ -1,7 +1,9 @@
 package org.read.mobile
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SpeechVoiceRankingTest {
@@ -104,6 +106,39 @@ class SpeechVoiceRankingTest {
     }
 
     @Test
+    fun isRelevantSpeechVoice_keepsDeviceLanguageAndEnglishOnly() {
+        assertTrue(
+            isRelevantSpeechVoiceForHeuristics(voice("en-us"), "en", "US")
+        )
+        assertTrue(
+            isRelevantSpeechVoiceForHeuristics(voice("en-gb", country = "GB"), "en", "US")
+        )
+        assertTrue(
+            isRelevantSpeechVoiceForHeuristics(
+                voice("de-voice", language = "de", country = "DE"),
+                "de",
+                "DE"
+            )
+        )
+        assertFalse(
+            isRelevantSpeechVoiceForHeuristics(
+                voice("ja-voice", language = "ja", country = "JP"),
+                "en",
+                "US"
+            )
+        )
+        // A voice whose model data is not downloaded cannot be offered even
+        // when the language matches.
+        assertFalse(
+            isRelevantSpeechVoiceForHeuristics(
+                voice("en-us-uninstalled").copy(requiresInstall = true),
+                "en",
+                "US"
+            )
+        )
+    }
+
+    @Test
     fun pickBestQuality_returnsNullWhenOnlyUnrelatedLanguagesExist() {
         val best = pickBestQualityVoiceNameForHeuristics(
             voices = listOf(
@@ -115,5 +150,26 @@ class SpeechVoiceRankingTest {
         )
 
         assertNull(best)
+    }
+
+    @Test
+    fun resolveSelectedSpeechEnginePackage_keepsOnlyAnAdvertisedEngine() {
+        val engines = listOf(
+            SpeechEngineOption("com.example.fast", "Fast speech"),
+            SpeechEngineOption("com.example.neural", "Neural speech")
+        )
+
+        assertEquals(
+            "com.example.neural",
+            resolveSelectedSpeechEnginePackage("com.example.neural", engines)
+        )
+        assertNull(resolveSelectedSpeechEnginePackage("com.example.removed", engines))
+        assertNull(resolveSelectedSpeechEnginePackage(null, engines))
+    }
+
+    @Test
+    fun distinctiveVoiceNameTail_preservesSpeakerForGenericQualityTiers() {
+        assertEquals("alba medium", distinctiveVoiceNameTail("en_GB-alba-medium"))
+        assertEquals("neural", distinctiveVoiceNameTail("en-us-neural"))
     }
 }

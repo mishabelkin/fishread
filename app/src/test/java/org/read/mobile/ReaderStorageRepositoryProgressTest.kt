@@ -28,6 +28,21 @@ class ReaderStorageRepositoryProgressTest {
     }
 
     @Test
+    fun readingProgressFor_keepsDocumentsThatDifferOnlyByQuerySeparate() {
+        val repository = freshRepository()
+        val first = "https://news.ycombinator.com/item?id=1"
+        val second = "https://news.ycombinator.com/item?id=2"
+
+        repository.saveReadingProgress(first, blockIndex = 30, scrollOffset = 10)
+
+        assertNull(repository.readingProgressFor(second))
+        assertEquals(
+            ReadingProgress(blockIndex = 30, scrollOffset = 10),
+            repository.readingProgressFor("https://news.ycombinator.com/item?id=1&utm_source=share")
+        )
+    }
+
+    @Test
     fun readingProgressFor_keepsCapturedTextProgressScopedToExactSource() {
         val repository = freshRepository()
         val firstCapture = "read-capture://captured/100"

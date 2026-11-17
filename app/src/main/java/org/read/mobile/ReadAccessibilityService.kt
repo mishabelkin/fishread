@@ -66,15 +66,20 @@ internal fun looksLikeBrowserPackage(packageName: String): Boolean {
         return false
     }
 
-    return lower.contains("chrome") ||
-        lower.contains("firefox") ||
-        lower.contains("brave") ||
-        lower.contains("browser") ||
-        lower.contains("opera") ||
-        lower.contains("duckduckgo") ||
-        lower.contains("emmx") ||
-        lower.contains("edge")
+    // Match whole package segments: substring matching made "knowledge" an
+    // Edge browser and "cooperative" an Opera browser.
+    return lower.split('.').any { segment ->
+        segment in BROWSER_PACKAGE_SEGMENTS ||
+            segment.contains("browser") ||
+            segment.startsWith("chrome") ||
+            segment.startsWith("firefox")
+    }
 }
+
+private val BROWSER_PACKAGE_SEGMENTS = setOf(
+    "chrome", "chromium", "firefox", "fenix", "brave", "opera", "duckduckgo",
+    "emmx", "edge", "vivaldi", "kiwi", "sbrowser"
+)
 
 internal data class TrackedBrowserUrl(
     val packageName: String,
@@ -455,6 +460,15 @@ class ReadAccessibilityService : AccessibilityService() {
         private const val SCROLL_REPEAT_GAP_MS = 140L
         private const val COLLECT_EVERY_CYCLES = 3
         private const val INTERMEDIATE_SETTLE_DELAY_MS = 250L
+        private const val PAGE_SIGNATURE_MAX_NODES = 600
+        // Address-bar view ids of common browsers (prefixed with the package).
+        private val BROWSER_URL_BAR_VIEW_ID_SUFFIXES = listOf(
+            "url_bar",
+            "mozac_browser_toolbar_url_view",
+            "location_bar_edit_text",
+            "url_field",
+            "omnibarTextInput"
+        )
         private const val BROWSER_URL_TRACK_MAX_AGE_MS = 60_000L
         private const val BROWSER_URL_TRACK_THROTTLE_MS = 1_000L
     }
@@ -521,7 +535,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val activePackageName = root.packageName?.toString().orEmpty()
         val activePageSignature = findBrowserPageSignature(root)
-        val currentUrl = findBrowserCurrentUrl(root)?.also { resolvedUrl ->
+        val currentUrl = (findBrowserUrlByViewId(root) ?: findBrowserCurrentUrl(root))?.also { resolvedUrl ->
             rememberTrackedBrowserUrl(activePackageName, resolvedUrl, activePageSignature)
         } ?: resolveRecentTrackedBrowserUrl(
             activePackageName = activePackageName,
@@ -537,7 +551,7 @@ class ReadAccessibilityService : AccessibilityService() {
         }
 
         if (currentUrl != null) {
-            val session = AccessibilityCaptureSession(sourceLabel = currentUrl)
+            val session = AccessibilityCaptureSession(sourceLabel = currentUrl, packageName = activePackageName)
             val windowSummary = collectCurrentWindowBlocks(session, root)
             val initialScrollTarget = findBestScrollableNode(root)
             val shouldCaptureRenderedBrowserText = shouldPreferCapturedBrowserPage(
@@ -618,7 +632,7 @@ class ReadAccessibilityService : AccessibilityService() {
             return
         }
 
-        val session = AccessibilityCaptureSession()
+        val session = AccessibilityCaptureSession(packageName = activePackageName)
         val windowSummary = collectCurrentWindowBlocks(session, root)
         val initialScrollTarget = findBestScrollableNode(root)
         if (windowSummary.newBlockCount == 0 && initialScrollTarget == null) {
@@ -650,7 +664,7 @@ class ReadAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun extractCapturedBlocks(
+    internal fun extractCapturedBlocks(
         root: AccessibilityNodeInfo,
         visibleOnly: Boolean = true,
         preserveSourceOrder: Boolean = false
@@ -672,41 +686,29 @@ class ReadAccessibilityService : AccessibilityService() {
         // it must not be recycled here (the session owns it).
         val cachedRoot = preferredContentRoot?.takeIf { it.refresh() }
         val contentRoot = cachedRoot ?: findBestScrollableNode(root)
-        // During scroll steps the exposed pass is a superset of the visible one;
-        // skipping the visible traversal halves the per-cycle tree walk.
-        val visibleBlocks = if (skipVisiblePass) {
-            emptyList()
-        } else {
-            (contentRoot ?: root).let { contentNode ->
-                extractCapturedBlocks(contentNode, visibleOnly = true, preserveSourceOrder = browserSourceOrder)
-            }
-        }
-        val exposedBlocks = if (shouldUseExposedAccessibilityBlocks(activePackageName, session.sourceLabel)) {
-            contentRoot?.let { scrollTarget ->
-                try {
-                    extractCapturedBlocks(scrollTarget, visibleOnly = false, preserveSourceOrder = browserSourceOrder)
-                } finally {
-                    if (scrollTarget !== cachedRoot) {
-                        scrollTarget.recycle()
-                    }
-                }
-            }.orEmpty()
-        } else {
+        // Accessibility traversal involves cross-process calls. Collect once,
+        // then derive both views from the same snapshot in memory.
+        val rawBlocks = mutableListOf<AccessibilityTextBlock>()
+        try {
+            collectCandidateBlocks(contentRoot ?: root, rawBlocks, visibleOnly = false)
+        } finally {
             if (contentRoot !== cachedRoot) {
                 contentRoot?.recycle()
             }
+        }
+        val visibleBlocks = if (skipVisiblePass) {
+            emptyList()
+        } else {
+            mergeAccessibilityBlocks(rawBlocks.filter { it.isVisibleToUser }, browserSourceOrder)
+        }
+        val exposedBlocks = if (shouldUseExposedAccessibilityBlocks(activePackageName, session.sourceLabel)) {
+            mergeAccessibilityBlocks(rawBlocks, browserSourceOrder)
+        } else {
             emptyList()
         }
 
         var addedCount = 0
-        val combinedBlocks = buildList {
-            addAll(visibleBlocks)
-            exposedBlocks.forEach { exposed ->
-                if (visibleBlocks.none { normalizeAccessibilityToken(it) == normalizeAccessibilityToken(exposed) }) {
-                    add(exposed)
-                }
-            }
-        }
+        val combinedBlocks = chooseAccessibilitySnapshotBlocks(visibleBlocks, exposedBlocks)
         val combinedChars = combinedBlocks.sumOf { it.length }
 
         combinedBlocks.forEach { block ->
@@ -861,6 +863,12 @@ class ReadAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun sessionRootInActiveWindow(session: AccessibilityCaptureSession): AccessibilityNodeInfo? {
+        val root = rootInActiveWindow ?: return null
+        val expectedPackage = session.packageName ?: return root
+        return root.takeIf { it.packageName?.toString() == expectedPackage }
+    }
+
     private fun performForwardScroll(session: AccessibilityCaptureSession): Boolean {
         session.scrollTargetNode?.let { cached ->
             if (cached.refresh() && cached.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)) {
@@ -869,7 +877,7 @@ class ReadAccessibilityService : AccessibilityService() {
             cached.recycle()
             session.scrollTargetNode = null
         }
-        val root = rootInActiveWindow ?: return false
+        val root = sessionRootInActiveWindow(session) ?: return false
         val scrollTarget = findBestScrollableNode(root) ?: return false
         session.scrollTargetNode = scrollTarget
         return scrollTarget.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
@@ -881,8 +889,10 @@ class ReadAccessibilityService : AccessibilityService() {
                 if (activeCaptureSession !== session) {
                     return@postDelayed
                 }
-                val refreshedRoot = rootInActiveWindow
+                val refreshedRoot = sessionRootInActiveWindow(session)
                 if (refreshedRoot == null) {
+                    // The window is gone or another app is in front: finish
+                    // with what was collected from the original page.
                     finishCapture(session)
                     return@postDelayed
                 }
@@ -961,7 +971,7 @@ class ReadAccessibilityService : AccessibilityService() {
                         if (activeCaptureSession !== session) {
                             return@postDelayed
                         }
-                        rootInActiveWindow?.let { refreshedRoot ->
+                        sessionRootInActiveWindow(session)?.let { refreshedRoot ->
                             collectCurrentWindowBlocks(session, refreshedRoot)
                         }
                         finishCapture(session)
@@ -1109,10 +1119,12 @@ class ReadAccessibilityService : AccessibilityService() {
                     normalizeAccessibilityUrlCandidate(rawText).forEach { url ->
                         candidates += AccessibilityUrlCandidate(
                             url = url,
+                            // Parenthesised: without them Kotlin parsed the
+                            // later bonuses into the first if's else branch.
                             score = markerScore +
-                                if (node.isVisibleToUser) 2 else 0 +
-                                if (node.isFocused || node.isAccessibilityFocused) 2 else 0 +
-                                if (rawText.contains("http://", ignoreCase = true) || rawText.contains("https://", ignoreCase = true)) 2 else 0
+                                (if (node.isVisibleToUser) 2 else 0) +
+                                (if (node.isFocused || node.isAccessibilityFocused) 2 else 0) +
+                                (if (rawText.contains("http://", ignoreCase = true) || rawText.contains("https://", ignoreCase = true)) 2 else 0)
                         )
                     }
                 }
@@ -1136,11 +1148,17 @@ class ReadAccessibilityService : AccessibilityService() {
     private fun findBrowserPageSignature(root: AccessibilityNodeInfo): String? {
         var bestScore = Int.MIN_VALUE
         var bestSignature: String? = null
+        // The title sits near the top of the tree; Chrome reports off-screen
+        // nodes as visible, so an unbounded walk visited the whole article.
+        // Capture and background tracking share this bound, so their
+        // signatures stay comparable.
+        var visitedNodes = 0
 
         fun visit(node: AccessibilityNodeInfo, depth: Int = 0) {
-            if (!node.isVisibleToUser) {
+            if (!node.isVisibleToUser || visitedNodes >= PAGE_SIGNATURE_MAX_NODES) {
                 return
             }
+            visitedNodes += 1
 
             val rawText = node.text?.toString()
             val signature = normalizeBrowserPageSignature(rawText)
@@ -1182,7 +1200,9 @@ class ReadAccessibilityService : AccessibilityService() {
         node: AccessibilityNodeInfo,
         output: MutableList<AccessibilityTextBlock>,
         visibleOnly: Boolean,
-        depth: Int = 0
+        depth: Int = 0,
+        ancestorsVisible: Boolean = true,
+        coveredAncestorText: String? = null
     ) {
         if (visibleOnly && !node.isVisibleToUser) {
             return
@@ -1193,7 +1213,11 @@ class ReadAccessibilityService : AccessibilityService() {
             rawContentDescription = node.contentDescription?.toString()
         )
 
-        if (textCandidate != null && shouldIncludeNodeText(node, textCandidate)) {
+        val normalizedCandidate = textCandidate?.text?.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")?.trim()
+        val coveredByAncestor = !normalizedCandidate.isNullOrBlank() &&
+            coveredAncestorText?.contains(normalizedCandidate) == true
+        var descendantCoverage = coveredAncestorText
+        if (textCandidate != null && !coveredByAncestor && shouldIncludeNodeText(node, textCandidate)) {
             val bounds = Rect().also(node::getBoundsInScreen)
             output += AccessibilityTextBlock(
                 text = textCandidate.text,
@@ -1204,13 +1228,16 @@ class ReadAccessibilityService : AccessibilityService() {
                 isHeading = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && node.isHeading,
                 isClickable = node.isClickable,
                 className = node.className?.toString().orEmpty(),
-                packageName = node.packageName?.toString().orEmpty()
+                packageName = node.packageName?.toString().orEmpty(),
+                isVisibleToUser = ancestorsVisible && node.isVisibleToUser
             )
+            descendantCoverage = normalizedCandidate
         }
 
         for (index in 0 until node.childCount) {
             node.childWithPrefetch(index, depth)?.let { child ->
-                collectCandidateBlocks(child, output, visibleOnly, depth + 1)
+                collectCandidateBlocks(child, output, visibleOnly, depth + 1,
+                    ancestorsVisible && node.isVisibleToUser, descendantCoverage)
                 child.recycle()
             }
         }
@@ -1323,11 +1350,10 @@ class ReadAccessibilityService : AccessibilityService() {
                     continue
                 }
 
-                if (
-                    normalizedChildText == normalizedNodeText ||
-                    (normalizedNodeText.length > normalizedChildText.length &&
-                        normalizedNodeText.contains(normalizedChildText))
-                ) {
+                // A child exposing only a link is not a replacement for the
+                // parent's whole sentence. Keep the parent in that case; the
+                // collector suppresses child text already covered by it.
+                if (normalizedChildText == normalizedNodeText) {
                     return true
                 }
             } finally {
@@ -1356,10 +1382,35 @@ class ReadAccessibilityService : AccessibilityService() {
         lastBrowserUrlTrackAttemptAtMs = nowMs
 
         val root = rootInActiveWindow ?: return
+        // Background tracking runs while the user browses, on the main thread
+        // that also delivers speech callbacks. Only the cheap view-id lookup is
+        // used here; the full-tree search is reserved for the capture tap.
+        val currentUrl = findBrowserUrlByViewId(root) ?: return
         val pageSignature = findBrowserPageSignature(root)
-        findBrowserCurrentUrl(root)?.let { currentUrl ->
-            rememberTrackedBrowserUrl(packageName, currentUrl, pageSignature)
+        rememberTrackedBrowserUrl(packageName, currentUrl, pageSignature)
+    }
+
+    private fun findBrowserUrlByViewId(root: AccessibilityNodeInfo): String? {
+        val packageName = root.packageName?.toString()?.takeIf { it.isNotBlank() } ?: return null
+        for (idSuffix in BROWSER_URL_BAR_VIEW_ID_SUFFIXES) {
+            val nodes = runCatching {
+                root.findAccessibilityNodeInfosByViewId("$packageName:id/$idSuffix")
+            }.getOrNull().orEmpty()
+            try {
+                for (node in nodes) {
+                    val url = sequenceOf(node.text?.toString(), node.contentDescription?.toString())
+                        .filterNotNull()
+                        .flatMap { normalizeAccessibilityUrlCandidate(it).asSequence() }
+                        .firstOrNull()
+                    if (url != null) {
+                        return url
+                    }
+                }
+            } finally {
+                nodes.forEach { it.recycle() }
+            }
         }
+        return null
     }
 
     private fun rememberTrackedBrowserUrl(
@@ -1451,7 +1502,9 @@ internal fun trimBrowserFallbackBlocks(
                 // drop the card and keep reading instead of cutting the article.
                 if (
                     decision.reason in ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS &&
-                    hasSubstantialBodyAhead(afterStart, index + 1)
+                    hasSubstantialArticleBodyAhead(afterStart, index + 1) { text ->
+                        ReaderBlock(ReaderBlockType.Paragraph, text)
+                    }
                 ) {
                     continue
                 }
@@ -1550,67 +1603,6 @@ private fun looksLikeCaptionBeforeCreditLine(normalized: String): Boolean {
         return false
     }
     return true
-}
-
-// Related-article cards are a headline followed by a sentence-shaped deck, so a
-// prose-looking block only counts as body when it is NOT preceded by a
-// headline-shaped block — otherwise recirculation decks rescue terminal markers
-// and junk leaks into the article.
-internal fun looksLikeHeadlineShapedBlock(text: String): Boolean {
-    val normalized = text.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
-    if (normalized.length !in 8..90) {
-        return false
-    }
-    val last = normalized.lastOrNull()
-    if (last == '.' || last == '!' || last == '?') {
-        return false
-    }
-    val tokens = normalized.split(' ').filter { it.isNotBlank() }
-    if (tokens.size !in 2..14) {
-        return false
-    }
-    val capitalized = tokens.count { it.firstOrNull()?.isUpperCase() == true }
-    return capitalized * 5 >= tokens.size * 3
-}
-
-private fun hasSubstantialBodyAhead(blocks: List<String>, fromIndex: Int): Boolean {
-    var bodyLikeBlocks = 0
-    var inspected = 0
-    var previousText: String? = null
-    for (i in fromIndex until blocks.size) {
-        if (inspected >= 12) {
-            break
-        }
-        inspected++
-        val normalized = blocks[i].replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ").trim()
-        // A hard copyright footer ends the article unconditionally; blocks
-        // beyond it are recirculation repeats, never continuing body.
-        val lowerText = normalized.lowercase(Locale.US)
-        if (lowerText.contains("copyright") && lowerText.contains("all rights reserved")) {
-            break
-        }
-        val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
-        previousText = normalized
-        if (normalized.length < 100 || precededByHeadline) {
-            continue
-        }
-        val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
-            normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
-        if (endsLikeSentence) {
-            // One long prose paragraph is decisive (mirrors the DOM cleanup
-            // lookahead): a lone final paragraph after a mid-article card must
-            // not be discarded, while short card summaries still need a second
-            // confirming block.
-            if (normalized.length >= 160) {
-                return true
-            }
-            bodyLikeBlocks++
-            if (bodyLikeBlocks >= 2) {
-                return true
-            }
-        }
-    }
-    return false
 }
 
 private fun findBrowserFallbackStartIndex(blocks: List<String>): Int {
@@ -1856,6 +1848,11 @@ private fun looksLikeBrowserFallbackTerminalBoundaryBlock(text: String): Boolean
         return true
     }
 
+    // A full sentence that mentions footer phrases is article prose.
+    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+        return false
+    }
+
     val terminalPrefixes = listOf(
         "discussion about this post",
         "join the discussion",
@@ -1962,6 +1959,9 @@ private data class AccessibilityCaptureSession(
     val blocks: MutableList<String> = mutableListOf(),
     val seenTokens: MutableSet<String> = linkedSetOf(),
     val sourceLabel: String? = null,
+    // The app the capture started in. If another app comes to the front
+    // mid-capture (a call, an app switch), later passes must not read it.
+    val packageName: String? = null,
     var scrollStepCount: Int = 0,
     var stalledScrollCount: Int = 0
 )
@@ -1982,8 +1982,14 @@ internal data class AccessibilityTextBlock(
     val isHeading: Boolean,
     val isClickable: Boolean,
     val className: String,
-    val packageName: String
+    val packageName: String,
+    val isVisibleToUser: Boolean = true
 )
+
+internal fun chooseAccessibilitySnapshotBlocks(
+    visibleBlocks: List<String>,
+    exposedBlocks: List<String>
+): List<String> = exposedBlocks.ifEmpty { visibleBlocks }
 
 private fun findBestScrollableNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
     var bestNode: AccessibilityNodeInfo? = null
@@ -2069,9 +2075,14 @@ internal fun mergeAccessibilityBlocks(
     // Re-sorting by geometry tears inline links (inflated touch bounds) out of
     // their sentences and clusters them into junk blocks on link-dense pages.
     // The geometric sort remains for non-browser apps with arbitrary layouts.
-    val deduplicated = blocks
-        .filterNot(::looksLikeNoisyAccessibilityBlock)
-        .distinctBy { normalizeAccessibilityToken(it.text) }
+    val readable = blocks.filterNot(::looksLikeNoisyAccessibilityBlock)
+    val deduplicated = if (preserveSourceOrder) {
+        // Repeated words/names at different positions belong to different
+        // sentences. Deduplicate only the same text at the same location.
+        readable.distinctBy { listOf(it.text, it.top, it.left, it.bottom, it.right) }
+    } else {
+        readable.distinctBy { normalizeAccessibilityToken(it.text) }
+    }
     val ordered = if (preserveSourceOrder) {
         deduplicated
     } else {
@@ -2089,7 +2100,7 @@ internal fun mergeAccessibilityBlocks(
                 isHeading = previous.isHeading && block.isHeading,
                 isClickable = previous.isClickable && block.isClickable
             )
-        } else if (previous != null && shouldReverseMergeAccessibilityBlocks(previous, block)) {
+        } else if (!preserveSourceOrder && previous != null && shouldReverseMergeAccessibilityBlocks(previous, block)) {
             merged[merged.lastIndex] = previous.copy(
                 text = joinAccessibilityBlockText(block.text, previous.text),
                 top = minOf(previous.top, block.top),
@@ -2731,7 +2742,8 @@ internal fun normalizeAccessibilityToken(text: String): String {
 
 // Compiled once: these run per captured block during capture and trimming.
 private val ACCESSIBILITY_WHITESPACE_RUN_REGEX = Regex("""\s+""")
-private val ACCESSIBILITY_NON_ALNUM_SPACE_REGEX = Regex("""[^a-z0-9 ]""")
+// Unicode-aware so non-Latin captures are not reduced to blank tokens and dropped.
+private val ACCESSIBILITY_NON_ALNUM_SPACE_REGEX = Regex("""[^\p{L}\p{N} ]""")
 
 private fun looksLikeCapturedTitle(text: String): Boolean {
     if (text.length !in 6..140) {

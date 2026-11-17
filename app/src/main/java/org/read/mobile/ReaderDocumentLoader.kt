@@ -86,6 +86,31 @@ internal fun isLikelyArticleContentContainer(element: Element): Boolean {
         (headingCount >= 1 || hasArticleMarker)
 }
 
+private val WEB_SLUG_ID_CONTENT_TAGS = setOf("p", "li", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6")
+
+// Site generators (Hugo, Jekyll, Ghost, Pandoc, Wikipedia) give headings and
+// sections ids that are slugs of their own text: id="social-security",
+// id="related-work". Such an id says what the content is about, not that it is
+// interface chrome, so it is not used as marker evidence. Single-word ids on
+// wrappers ("comments", "discussion") still count.
+internal fun webMarkerIdFor(element: Element): String {
+    val id = element.id()
+    if (id.isBlank()) {
+        return ""
+    }
+    if (element.tagName().lowercase(Locale.US) in WEB_SLUG_ID_CONTENT_TAGS) {
+        return ""
+    }
+    val idWords = normalizeWebMarkerText(id)
+    if (idWords.contains(' ')) {
+        val headingText = element.selectFirst("h1, h2, h3, h4, h5, h6")?.text().orEmpty()
+        if (headingText.isNotBlank() && normalizeWebMarkerText(headingText) == idWords) {
+            return ""
+        }
+    }
+    return id
+}
+
 internal fun looksLikeNoisyWebContainerForHeuristics(element: Element): Boolean {
     if (isLikelyArticleContentContainer(element)) {
         return false
@@ -93,7 +118,7 @@ internal fun looksLikeNoisyWebContainerForHeuristics(element: Element): Boolean 
 
     val marker = normalizeWebMarkerText(
         element.className(),
-        element.id(),
+        webMarkerIdFor(element),
         element.attr("role"),
         element.attr("aria-label"),
         element.attr("data-testid")
@@ -271,15 +296,17 @@ private fun looksLikePdfSelectionAuthorLine(text: String): Boolean {
     }
 }
 
+private val WEB_MARKER_CAMEL_CASE_REGEX = Regex("([a-z])([A-Z])")
+private val WEB_MARKER_SEPARATOR_REGEX = Regex("""[^a-z0-9]+""")
+
 private fun normalizeWebMarkerText(vararg parts: String): String {
     return parts
         .asSequence()
         .filter { it.isNotBlank() }
         .joinToString(" ")
-        .replace(Regex("([a-z])([A-Z])"), "$1 $2")
+        .replace(WEB_MARKER_CAMEL_CASE_REGEX, "$1 $2")
         .lowercase(Locale.US)
-        .replace(Regex("""[^a-z0-9]+"""), " ")
-        .replace(Regex("""\s+"""), " ")
+        .replace(WEB_MARKER_SEPARATOR_REGEX, " ")
         .trim()
 }
 
@@ -287,21 +314,20 @@ private fun webMarkerContainsPhrase(marker: String, phrase: String): Boolean {
     if (marker.isBlank()) {
         return false
     }
-    val normalizedPhrase = normalizeWebMarkerText(phrase)
-    if (normalizedPhrase.isBlank()) {
-        return false
-    }
-    return marker == normalizedPhrase ||
-        marker.startsWith("$normalizedPhrase ") ||
-        marker.endsWith(" $normalizedPhrase") ||
-        marker.contains(" $normalizedPhrase ")
+    // Callers supply lowercase, space-separated marker constants.
+    return marker == phrase ||
+        marker.startsWith("$phrase ") ||
+        marker.endsWith(" $phrase") ||
+        marker.contains(" $phrase ")
 }
 
 // Hot path: these run for every block, several times per block, on every article
 // open \u2014 keep the patterns precompiled.
 private val WEB_WHITESPACE_RUN_REGEX = Regex("\\s+")
 private val WEB_SPACE_BEFORE_PUNCTUATION_REGEX = Regex("""\s+([,.;:!?])""")
-private val WEB_NON_ALNUM_SPACE_REGEX = Regex("""[^a-z0-9 ]""")
+// Unicode-aware: an ASCII-only class blanked every Cyrillic, Greek or CJK key,
+// and blank keys are treated as "nothing here" and dropped.
+private val WEB_NON_ALNUM_SPACE_REGEX = Regex("""[^\p{L}\p{N} ]""")
 
 internal fun normalizeWebBlockTextForHeuristics(text: String): String {
     return text
@@ -337,6 +363,17 @@ internal fun resolveRedirectUrlPreservingWwwForHeuristics(
     }
 
     return resolved.toString()
+}
+
+// Keeps the www host where that helps, but never re-requests the URL that just
+// redirected: a site canonicalising www -> bare domain on the same path would
+// otherwise loop until the redirect limit and fail.
+internal fun nextRedirectUrlForHeuristics(currentUrl: String, redirectLocation: String): String {
+    val preferred = resolveRedirectUrlPreservingWwwForHeuristics(currentUrl, redirectLocation)
+    if (preferred.trimEnd('/') != currentUrl.trimEnd('/')) {
+        return preferred
+    }
+    return URI(currentUrl).resolve(redirectLocation).toString()
 }
 
 internal fun retryUrlWithWwwHostForHeuristics(urlString: String): String? {
@@ -457,7 +494,7 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
             ReaderBlockType.Paragraph -> ReaderBlockType.Paragraph
             else -> ReaderBlockType.Paragraph
         }
-        val dedupeKey = normalizeWebDedupeKeyForHeuristics(normalizedText.take(220))
+        val dedupeKey = normalizeWebDedupeKeyForHeuristics(normalizedText)
         if (dedupeKey.isBlank()) {
             continue
         }
@@ -480,7 +517,7 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
                 // instead of truncating the document (same rescue as the capture path).
                 if (
                     chromeDecision.reason in ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS &&
-                    hasSubstantialWebBodyAhead(blocks, blockIndex + 1, asReaderBlock)
+                    hasSubstantialArticleBodyAhead(blocks, blockIndex + 1, asReaderBlock)
                 ) {
                     continue
                 }
@@ -493,7 +530,9 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
         }
 
         if (shouldStopWebFlowForHeuristics(normalizedText, normalizedType)) {
-            if (startedContent) {
+            // Same rescue as classifier terminals: if real prose follows, this
+            // was a mid-article marker (or a subhead) — drop it, keep reading.
+            if (startedContent && !hasSubstantialArticleBodyAhead(blocks, blockIndex + 1, asReaderBlock)) {
                 stoppedContent = true
             }
             continue
@@ -503,7 +542,7 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
             continue
         }
 
-        val fullCandidateKey = normalizeWebDedupeKeyForHeuristics(normalizedText)
+        val fullCandidateKey = dedupeKey
 
         val previous = cleaned.lastOrNull()
         val previousReaderBlock = previous?.let(asReaderBlock)
@@ -549,53 +588,6 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
     }
 
     return cleaned
-}
-
-private fun <T> hasSubstantialWebBodyAhead(
-    blocks: List<T>,
-    fromIndex: Int,
-    asReaderBlock: (T) -> ReaderBlock
-): Boolean {
-    var bodyLikeBlocks = 0
-    var inspected = 0
-    var previousText: String? = null
-    for (i in fromIndex until blocks.size) {
-        if (inspected >= 12) {
-            break
-        }
-        inspected++
-        val text = normalizeWebBlockTextForHeuristics(asReaderBlock(blocks[i]).text)
-        // A hard copyright footer ends the article unconditionally; blocks
-        // beyond it are recirculation repeats, never continuing body.
-        val lowerText = text.lowercase(Locale.US)
-        if (lowerText.contains("copyright") && lowerText.contains("all rights reserved")) {
-            break
-        }
-        // Recirculation decks (sentence-shaped card summaries) follow headline-
-        // shaped blocks; they must not count as continuing body.
-        val precededByHeadline = previousText?.let(::looksLikeHeadlineShapedBlock) == true
-        previousText = text
-        if (text.length < 100 || precededByHeadline) {
-            continue
-        }
-        val endsLikeSentence = text.endsWith(".") || text.endsWith("!") ||
-            text.endsWith("?") || text.endsWith("”") || text.endsWith("\"")
-        if (endsLikeSentence) {
-            // One long prose paragraph is decisive: articles often end with a
-            // single substantial paragraph after a mid-article card, and the
-            // two-block minimum was silently discarding it. Shorter sentence-
-            // shaped blocks still need a second confirmation so a lone card
-            // summary cannot trigger a rescue.
-            if (text.length >= 160) {
-                return true
-            }
-            bodyLikeBlocks++
-            if (bodyLikeBlocks >= 2) {
-                return true
-            }
-        }
-    }
-    return false
 }
 
 private fun isDuplicateOfKeptWebBlock(
@@ -714,15 +706,39 @@ private fun removeEconomistTerminalBoxTail(container: Element, sourceLabel: Stri
     }
 }
 
+// Only block-level elements can end an article. An inline link inside a
+// sentence ("You can <a>contact us</a> securely") must never truncate it.
+private val WEB_FOOTER_TAIL_BLOCK_TAGS = setOf(
+    "p", "div", "li", "ul", "ol", "section", "footer", "nav", "aside",
+    "h1", "h2", "h3", "h4", "h5", "h6"
+)
+
+private val WEB_FOOTER_TAIL_BODY_TAGS = setOf("p", "li", "blockquote", "h1", "h2", "h3", "h4")
+
 private fun removeWebTerminalFooterTail(container: Element) {
-    val terminalElement = container.getAllElements()
-        .drop(1)
-        .firstOrNull { element ->
-            val ownText = normalizeWebBlockTextForHeuristics(element.ownText())
-            ownText.isNotBlank() &&
-                looksLikeWebFooterTailLine(ownText) &&
-                hasSubstantialWebBodyBeforeElement(element, container)
-        } ?: return
+    val allElements = container.getAllElements().drop(1)
+    val terminalElement = allElements
+        .withIndex()
+        .firstOrNull { (index, element) ->
+            if (element.tagName().lowercase(Locale.US) !in WEB_FOOTER_TAIL_BLOCK_TAGS) {
+                return@firstOrNull false
+            }
+            val text = normalizeWebBlockTextForHeuristics(element.text())
+            if (text.isBlank() || !looksLikeWebFooterTailLine(text)) {
+                return@firstOrNull false
+            }
+            if (!hasSubstantialWebBodyBeforeElement(element, container)) {
+                return@firstOrNull false
+            }
+            // A mid-article tip box ("Contact Us") is followed by more prose;
+            // only a footer with nothing article-like after it ends the article.
+            val following = allElements
+                .drop(index + 1)
+                .filter { it.tagName().lowercase(Locale.US) in WEB_FOOTER_TAIL_BODY_TAGS }
+            !hasSubstantialArticleBodyAhead(following, 0) { candidate ->
+                ReaderBlock(ReaderBlockType.Paragraph, candidate.text())
+            }
+        }?.value ?: return
 
     var current: Element? = terminalElement
     while (current != null && current !== container) {
@@ -853,14 +869,28 @@ private fun shouldRemoveInlineWebUiElement(element: Element): Boolean {
         return true
     }
 
-    val fullText = normalizeWebBlockTextForHeuristics(element.text())
-    val ownText = normalizeWebBlockTextForHeuristics(element.ownText().ifBlank { fullText })
+    if (tagName == "a") {
+        return false
+    }
     val marker = normalizeWebMarkerText(
         element.className(),
         element.id(),
         element.attr("aria-label"),
         element.attr("data-testid")
     )
+    val hasNoisyMarker = marker.isNotBlank() && WEB_INLINE_UI_MARKER_PHRASES.any { phrase ->
+        webMarkerContainsPhrase(marker, phrase)
+    }
+
+    // Labels such as "like", "comment", and "save" are ordinary words when
+    // linked or emphasized inside prose. Only a marked widget wrapper or an
+    // actual control supplies evidence for deleting an inline descendant.
+    if (tagName in WEB_INLINE_TEXT_TAGS && !hasNoisyMarker) {
+        return false
+    }
+
+    val fullText = normalizeWebBlockTextForHeuristics(element.text())
+    val ownText = normalizeWebBlockTextForHeuristics(element.ownText().ifBlank { fullText })
 
     val utilityLike = ownText.isNotBlank() && (
         classifyArticleChromeBlock(
@@ -880,14 +910,6 @@ private fun shouldRemoveInlineWebUiElement(element: Element): Boolean {
         return true
     }
 
-    val noisyMarkerPhrases = listOf(
-        "share", "social", "comment", "comments", "discussion", "reply", "footer", "site info",
-        "site information", "newsletter", "subscribe", "breadcrumb", "safeframe",
-        "advertisement", "advert", "sponsored", "promo"
-    )
-    val hasNoisyMarker = marker.isNotBlank() && noisyMarkerPhrases.any { phrase ->
-        webMarkerContainsPhrase(marker, phrase)
-    }
     if (hasNoisyMarker) {
         if (fullText.isBlank() || !looksLikeArticleParagraphRemainder(fullText) || ownText.length <= 120) {
             return true
@@ -896,6 +918,26 @@ private fun shouldRemoveInlineWebUiElement(element: Element): Boolean {
 
     return tagName == "button" && (fullText.isBlank() || ownText.length <= 160 || utilityLike)
 }
+
+private val SUBSTACK_SKIPPED_TAGS = setOf(
+    "script", "style", "noscript", "nav", "aside", "footer", "form",
+    "figure", "figcaption", "iframe", "svg", "button", "input"
+)
+
+private val SUBSTACK_CONTENT_TAGS = setOf(
+    "p", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li"
+)
+
+private val WEB_INLINE_TEXT_TAGS = setOf(
+    "span", "em", "strong", "b", "i", "u", "s", "del", "ins", "small", "mark",
+    "code", "abbr", "cite", "q", "sub", "sup", "time"
+)
+
+private val WEB_INLINE_UI_MARKER_PHRASES = listOf(
+    "share", "social", "comment", "comments", "discussion", "reply", "footer", "site info",
+    "site information", "newsletter", "subscribe", "breadcrumb", "safeframe",
+    "advertisement", "advert", "sponsored", "promo"
+)
 
 private data class PublisherStripPatterns(
     val leadingLabel: Regex,
@@ -1352,6 +1394,9 @@ private fun shouldReplacePreviousDuplicateWebBlock(
         previousKey.length >= 40
 }
 
+private val WEB_MEDIA_CREDIT_MARKER_REGEX =
+    Regex("""\b(?:getty images|ap photo|associated press photo|bloomberg via getty|photo courtesy)\b""")
+
 private fun looksLikeStandaloneMediaCredit(
     text: String,
     blockType: ReaderBlockType
@@ -1407,14 +1452,10 @@ private fun looksLikeStandaloneMediaCaptionOrCredit(
         return true
     }
 
-    val mediaCreditMarkers = listOf(
-        "getty images",
-        "ap photo",
-        "associated press photo",
-        "bloomberg via getty",
-        "photo courtesy"
-    )
-    if (mediaCreditMarkers.any { lower.contains(it) }) {
+    // Word-bounded, and never on a full sentence: "Tourists snap photos…" and
+    // "Getty Images reported record revenue." are prose. A credit line is a
+    // label ("Jane Doe/Getty Images", "AP Photo/John Smith").
+    if (!endsLikeWebSentence(normalized) && WEB_MEDIA_CREDIT_MARKER_REGEX.containsMatchIn(lower)) {
         return true
     }
 
@@ -1638,6 +1679,11 @@ private fun looksLikeWebFooterTailLine(text: String): Boolean {
     if (lower == "subscriptions") {
         return true
     }
+    // Footer menus are label runs. A sentence that merely mentions "contact us"
+    // or "privacy policy and terms of service" is prose.
+    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+        return false
+    }
     val footerPrefixes = listOf(
         "contact us",
         "site map",
@@ -1721,11 +1767,19 @@ private fun looksLikeSiteInfoLine(text: String): Boolean {
         "all rights reserved"
     )
 
+    if (lower.startsWith("site information") || lower.startsWith("site index")) {
+        return true
+    }
+    // Site-info rows are label runs; a sentence naming two of these is prose.
+    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+        return false
+    }
+
     val tokenMatches = siteInfoTokens.count { token ->
         lower == token || lower.contains(token)
     }
 
-    return tokenMatches >= 2 || lower.startsWith("site information") || lower.startsWith("site index")
+    return tokenMatches >= 2
 }
 
 private fun looksLikeCopyrightFooterLine(text: String): Boolean {
@@ -1747,8 +1801,11 @@ private fun looksLikeCopyrightFooterLine(text: String): Boolean {
     ).any { lower.contains(it) }
     val hasTrackingHash = Regex("""\b[a-f0-9]{24,}\b""").containsMatchIn(lower)
 
+    // "©" is a footer glyph; the word "copyright" plus a publisher name is
+    // prose ("The New York Times sued OpenAI… alleging copyright infringement.").
+    val hasCopyrightSymbol = normalized.contains('©')
     return (hasCopyrightMarker && hasRightsMarker) ||
-        (hasCopyrightMarker && hasPublisherMarker) ||
+        (hasCopyrightSymbol && hasPublisherMarker && !(normalized.length > 80 && endsLikeWebSentence(normalized))) ||
         (hasRightsMarker && (hasPublisherMarker || hasTrackingHash))
 }
 
@@ -2122,6 +2179,19 @@ class ReaderDocumentLoader(
     }
 
     private fun downloadRemoteDocumentWithFallback(urlString: String): RemoteDocument {
+        // Most sites linked as http:// serve https; try that first and only
+        // fall back to the plain-http address when the secure one fails.
+        val secureUrl = urlString
+            .takeIf { it.startsWith("http://", ignoreCase = true) }
+            ?.let { "https://" + it.substring("http://".length) }
+        if (secureUrl != null) {
+            runCatching { downloadRemoteDocumentWithWwwRetry(secureUrl) }
+                .onSuccess { return it }
+        }
+        return downloadRemoteDocumentWithWwwRetry(urlString)
+    }
+
+    private fun downloadRemoteDocumentWithWwwRetry(urlString: String): RemoteDocument {
         return runCatching { downloadRemoteDocument(urlString) }
             .recoverCatching { error ->
                 val retryUrl = retryUrlWithWwwHostForHeuristics(urlString)
@@ -2159,7 +2229,7 @@ class ReaderDocumentLoader(
                     if (redirectCount >= MAX_HTTP_REDIRECTS) {
                         error(context.getString(R.string.error_unable_to_open_url))
                     }
-                    currentUrl = resolveRedirectUrlPreservingWwwForHeuristics(currentUrl, location)
+                    currentUrl = nextRedirectUrlForHeuristics(currentUrl, location)
                     return@repeat
                 }
 
@@ -2596,9 +2666,10 @@ class ReaderDocumentLoader(
             [data-testid*=caption], [aria-label*=caption], [class*=caption], [class*=photo-credit],
             [class*=image-credit], [role=navigation], [role=complementary]
             """.trimIndent().replace("\n", " ")
-        ).remove()
+        ).filterNot { it.tagName() == "a" && !it.attr("aria-hidden").equals("true", ignoreCase = true) }
+            .forEach { it.remove() }
         cleanedParsed.select("*").toList().forEach { element ->
-            if (looksLikeNoisyWebContainer(element)) {
+            if (isStructuralWebCleanupElement(element) && looksLikeNoisyWebContainer(element)) {
                 element.remove()
             }
         }
@@ -2768,8 +2839,7 @@ class ReaderDocumentLoader(
         parsed: org.jsoup.nodes.Document,
         html: String
     ): List<WebExtractionDebugBlock> {
-        val substackContainers = linkedSetOf<Element>()
-        listOf(
+        val substackContainers = parsed.select(listOf(
             ".available-content .body.markup",
             ".available-content .markup",
             "[data-testid*=post-content] .body.markup",
@@ -2781,11 +2851,12 @@ class ReaderDocumentLoader(
             "article .body.markup",
             "article .markup",
             ".body.markup"
-        ).forEach { selector ->
-            substackContainers += parsed.select(selector)
-        }
+        ).joinToString(", ")).toSet()
 
         val domBlocks = substackContainers
+            // The outer candidate includes its nested markup containers. Walk
+            // that subtree once instead of extracting the same article again.
+            .filter { container -> container.parents().none { it in substackContainers } }
             .map(::extractSubstackDomDebugBlocks)
             .filter { it.isNotEmpty() }
             .maxByOrNull { scoreWebBlockSet(it.map(WebExtractionDebugBlock::toReaderBlock)) }
@@ -2842,7 +2913,7 @@ class ReaderDocumentLoader(
                 return
             }
 
-            val dedupeKey = normalizeHistoryToken(text.take(220))
+            val dedupeKey = normalizeHistoryToken(text)
             if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
                 return
             }
@@ -2858,8 +2929,18 @@ class ReaderDocumentLoader(
 
         fun appendChildren(parent: Element) {
             parent.children().forEach { child ->
-                when (child.tagName().lowercase(Locale.US)) {
-                    "p", "blockquote", "pre", "h1", "h2", "h3", "h4" -> appendBlock(child)
+                val childTag = child.tagName().lowercase(Locale.US)
+                if (childTag in SUBSTACK_SKIPPED_TAGS) {
+                    return@forEach
+                }
+                // Marker classes/ids are only evidence on wrappers. On a paragraph
+                // or heading they are usually anchors or slugs of its own text
+                // (Substack headings carry class="header-anchor-post").
+                if (childTag !in SUBSTACK_CONTENT_TAGS && looksLikeNoisyWebContainer(child)) {
+                    return@forEach
+                }
+                when (childTag) {
+                    "p", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6" -> appendBlock(child)
                     "ul", "ol" -> child.children()
                         .filter { it.tagName().equals("li", ignoreCase = true) }
                         .forEach(::appendBlock)
@@ -2870,6 +2951,7 @@ class ReaderDocumentLoader(
                             appendChildren(child)
                         }
                     }
+                    else -> appendChildren(child)
                 }
             }
         }
@@ -2898,7 +2980,7 @@ class ReaderDocumentLoader(
                 return@forEach
             }
 
-            val dedupeKey = normalizeHistoryToken(text.take(220))
+            val dedupeKey = normalizeHistoryToken(text)
             if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
                 return@forEach
             }
@@ -3089,7 +3171,7 @@ class ReaderDocumentLoader(
                 return@forEach
             }
 
-            val dedupeKey = normalizeHistoryToken(text.take(220))
+            val dedupeKey = normalizeHistoryToken(text)
             if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
                 return@forEach
             }
@@ -3350,7 +3432,7 @@ class ReaderDocumentLoader(
         }
 
         val sanitizedElement = sanitizeWebExtractionElement(element)
-        val text = normalizeWebElementText(sanitizedElement)
+        val text = normalizeWebBlockText(sanitizedElement.text())
         if (
             classifyArticleChromeBlock(
                 text = text,
@@ -3416,7 +3498,8 @@ class ReaderDocumentLoader(
             [data-testid*=caption], [aria-label*=caption], [class*=caption], [class*=photo-credit],
             [class*=image-credit]
             """.trimIndent().replace("\n", " ")
-        ).remove()
+        ).filterNot { it.tagName() == "a" }
+            .forEach { it.remove() }
         cleaned.select("*").forEach { element ->
             if (!isStructuralWebCleanupElement(element)) {
                 return@forEach
@@ -3624,10 +3707,13 @@ class ReaderDocumentLoader(
         }
         val wordCount = text.split(' ').count { it.isNotBlank() }
         if (normalizedTag.startsWith("h")) {
-            return wordCount in 1..18 && text.length in 4..140
+            return wordCount in 1..18 && text.length in 2..140
         }
 
-        if (text.length < 45 && wordCount < 8) {
+        // Short sentences ("He was wrong.", "“Why?”") are prose; the length floor
+        // only applies to unpunctuated label-like text. Junk that does end in
+        // punctuation is still handled by the chrome classifier later.
+        if (text.length < 45 && wordCount < 8 && !(wordCount >= 2 && endsLikeWebSentence(text))) {
             return false
         }
 
@@ -3721,7 +3807,7 @@ class ReaderDocumentLoader(
     private fun looksLikeWebUiElementMarker(element: Element): Boolean {
         val marker = normalizeWebMarkerText(
             element.className(),
-            element.id(),
+            webMarkerIdFor(element),
             element.attr("role"),
             element.attr("aria-label"),
             element.attr("data-testid")
@@ -3747,7 +3833,7 @@ class ReaderDocumentLoader(
         return text
             .lowercase(Locale.US)
             .replace(Regex("""\s+"""), " ")
-            .replace(Regex("""[^a-z0-9 ]"""), "")
+            .replace(WEB_NON_ALNUM_SPACE_REGEX, "")
             .trim()
     }
 
@@ -3981,6 +4067,6 @@ private fun normalizeCapturedTextToken(text: String): String {
     return text
         .lowercase(Locale.US)
         .replace(Regex("""\s+"""), " ")
-        .replace(Regex("""[^a-z0-9 ]"""), "")
+        .replace(WEB_NON_ALNUM_SPACE_REGEX, "")
         .trim()
 }

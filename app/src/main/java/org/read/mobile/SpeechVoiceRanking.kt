@@ -1,5 +1,6 @@
 package org.read.mobile
 
+import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 import java.util.Locale
 
@@ -11,7 +12,8 @@ internal data class SpeechVoiceRankingInput(
     val country: String,
     val quality: Int,
     val latency: Int,
-    val requiresNetwork: Boolean
+    val requiresNetwork: Boolean,
+    val requiresInstall: Boolean = false
 )
 
 internal fun Voice.toSpeechVoiceRankingInput(): SpeechVoiceRankingInput {
@@ -21,7 +23,10 @@ internal fun Voice.toSpeechVoiceRankingInput(): SpeechVoiceRankingInput {
         country = locale?.country.orEmpty(),
         quality = quality,
         latency = latency,
-        requiresNetwork = isNetworkConnectionRequired
+        requiresNetwork = isNetworkConnectionRequired,
+        requiresInstall = runCatching {
+            features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) == true
+        }.getOrDefault(false)
     )
 }
 
@@ -61,6 +66,24 @@ internal fun speechVoiceComparatorForHeuristics(
         .thenBy { it.name }
 }
 
+// The picker and the automatic default only deal in voices the user can
+// actually listen to: device language or English. Multilingual engines
+// (Kokoro ships 53 speakers across 8+ languages) otherwise flood the list
+// with dozens of unusable entries.
+internal fun isRelevantSpeechVoiceForHeuristics(
+    voice: SpeechVoiceRankingInput,
+    defaultLanguage: String,
+    defaultCountry: String
+): Boolean {
+    // Voices whose model data is not on the device yet (engines flag them
+    // with the notInstalled feature) cannot be listened to and must not be
+    // offered.
+    if (voice.requiresInstall) {
+        return false
+    }
+    return speechVoiceLocaleBucketForHeuristics(voice, defaultLanguage, defaultCountry) <= 2
+}
+
 // The automatic choice when the user has not pinned a voice: the best-quality
 // offline voice matching the device language (or English). Returns null when
 // only unrelated-language voices exist — the engine default is a better bet
@@ -74,9 +97,7 @@ internal fun pickBestQualityVoiceNameForHeuristics(
         .asSequence()
         .filterNot { it.requiresNetwork }
         .filter { it.name.isNotBlank() }
-        .filter {
-            speechVoiceLocaleBucketForHeuristics(it, defaultLanguage, defaultCountry) <= 2
-        }
+        .filter { isRelevantSpeechVoiceForHeuristics(it, defaultLanguage, defaultCountry) }
         .sortedWith(speechVoiceComparatorForHeuristics(defaultLanguage, defaultCountry))
         .firstOrNull()
         ?.name

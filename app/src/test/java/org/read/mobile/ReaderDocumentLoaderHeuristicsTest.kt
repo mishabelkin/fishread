@@ -80,6 +80,25 @@ class ReaderDocumentLoaderHeuristicsTest {
     }
 
     @Test
+    fun nextRedirectUrl_followsWwwToBareDomainInsteadOfLooping() {
+        assertEquals(
+            "https://example.com/news/story",
+            nextRedirectUrlForHeuristics(
+                currentUrl = "https://www.example.com/news/story",
+                redirectLocation = "https://example.com/news/story"
+            )
+        )
+        // A redirect that changes the path still keeps the www host.
+        assertEquals(
+            "https://www.example.com/news/story/",
+            nextRedirectUrlForHeuristics(
+                currentUrl = "https://www.example.com/news/story?ref=x",
+                redirectLocation = "https://example.com/news/story/"
+            )
+        )
+    }
+
+    @Test
     fun retryUrlWithWwwHost_addsWwwForBareCustomDomain() {
         val retried = retryUrlWithWwwHostForHeuristics(
             "https://popularbydesign.org/p/academics-need-to-wake-up-on-ai-part-4c6"

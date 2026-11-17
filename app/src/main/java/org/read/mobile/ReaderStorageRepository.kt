@@ -28,6 +28,11 @@ class ReaderStorageRepository(
         private const val MAX_CACHE_BYTES = 96L * 1024L * 1024L
         private const val MAX_CACHE_FILE_COUNT = 24
         private const val DOCUMENT_CACHE_SCHEMA_VERSION = 15
+        private val TRACKING_QUERY_PARAMETERS = setOf(
+            "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid",
+            "mod", "smid", "smtyp", "ref", "ref_src", "ref_url", "cmpid", "share",
+            "unlocked_article_code", "_ga", "si"
+        )
     }
 
     private val storageLock = Any()
@@ -299,7 +304,9 @@ class ReaderStorageRepository(
             val cacheFile = cacheFileFor(document.sourceLabel)
             cacheFile.writeText(json.toString())
             cacheFile.setLastModified(System.currentTimeMillis())
-            evictCacheIfNeeded()
+            // The document is saved before it enters history, so it would
+            // otherwise be the only unprotected file — and the one evicted.
+            evictCacheIfNeeded(alsoProtect = cacheFile.nameWithoutExtension)
         }
     }
 
@@ -630,8 +637,9 @@ class ReaderStorageRepository(
         )
     }
 
-    private fun evictCacheIfNeeded(): CacheClearResult {
+    private fun evictCacheIfNeeded(alsoProtect: String? = null): CacheClearResult {
         val protectedCacheKeys = buildSet {
+            alsoProtect?.let(::add)
             loadHistory().forEach { add(stableCacheKey(it.sourceLabel)) }
             loadBookmarks().forEach { add(stableCacheKey(it.sourceLabel)) }
             loadReadingList().forEach { add(stableCacheKey(it.sourceLabel)) }
@@ -1166,7 +1174,7 @@ class ReaderStorageRepository(
         return text
             .lowercase(Locale.US)
             .replace(Regex("""\s+"""), " ")
-            .replace(Regex("""[^a-z0-9 ]"""), "")
+            .replace(Regex("""[^\p{L}\p{N} ]"""), "")
             .trim()
     }
 
@@ -1184,11 +1192,30 @@ class ReaderStorageRepository(
                     if (path.isNotBlank()) {
                         append(path.lowercase(Locale.US))
                     }
+                    // The query often IS the document (item?id=1 vs item?id=2,
+                    // forum?id=…, ?p=123). Only tracking/share parameters are
+                    // dropped so share links still match the original.
+                    canonicalQueryForHistory(uri.encodedQuery)?.let {
+                        append('?')
+                        append(it)
+                    }
                 }
             }
         }.getOrElse {
             normalizeHistoryToken(sourceLabel)
         }
+    }
+
+    private fun canonicalQueryForHistory(encodedQuery: String?): String? {
+        val parameters = encodedQuery
+            ?.split('&')
+            ?.filter { it.isNotBlank() }
+            ?.filterNot { parameter ->
+                val name = parameter.substringBefore('=').lowercase(Locale.US)
+                name.startsWith("utm_") || name in TRACKING_QUERY_PARAMETERS
+            }
+            .orEmpty()
+        return parameters.takeIf { it.isNotEmpty() }?.sorted()?.joinToString("&")
     }
 
     private fun knownSourceLabels(): Set<String> {

@@ -28,6 +28,7 @@ import android.view.ViewGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -356,6 +357,24 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     var lastAutoFollowHandledAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf(-1) }
     var activeReadingLineMetrics by remember(uiState.document?.sourceLabel) { mutableStateOf<ActiveReadingLineMetrics?>(null) }
     var pendingScrubAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf<Int?>(null) }
+    // System Back: leave copy-text mode first, then return from a library or
+    // settings screen to the open document (or to History when nothing is
+    // open). Only the reader itself, or History with no document, falls
+    // through to the system default and leaves the app.
+    val backTargetScreen = when {
+        textSelectionMode -> null
+        currentScreen == "document" -> null
+        uiState.document != null -> "document"
+        currentScreen != "history" -> "history"
+        else -> null
+    }
+    BackHandler(enabled = textSelectionMode || backTargetScreen != null) {
+        if (textSelectionMode) {
+            textSelectionMode = false
+        } else if (backTargetScreen != null) {
+            currentScreen = backTargetScreen
+        }
+    }
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             viewModel.openUri(context.contentResolver, uri)
@@ -584,6 +603,12 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         val targetIndex = documentListPrefixCount(document) + targetBlockIndex
         val targetOffset = if (pendingBookmark != null || pendingDocumentJumpBlockIndex != null) 0 else (progress?.scrollOffset ?: 0)
         listState.scrollToItem(targetIndex, targetOffset)
+        if (pendingBookmark != null || pendingDocumentJumpBlockIndex != null) {
+            // Clearing the jump re-runs this effect, which restores the saved
+            // position. The debounced saver has not caught up yet, so record the
+            // jump target now — otherwise the list snaps back to the old spot.
+            viewModel.saveReadingProgress(document.sourceLabel, targetBlockIndex, 0)
+        }
         if (pendingBookmark != null) {
             viewModel.clearPendingBookmark()
         }
@@ -3372,8 +3397,13 @@ private fun buildSummaryDisplayLines(text: String): List<SummaryDisplayLine> {
 internal fun buildSummaryDisplayLinesForUi(text: String): List<SummaryDisplayLine> {
     val normalizedText = normalizeSummaryTextForDisplay(text)
     val lines = mutableListOf<SummaryDisplayLine>()
-    val bulletRegex = Regex("""^\s*(?:[-*\u2022\u00B7\u25AA\u25E6]|\d+[.)])\s*(.+)$""")
-    val inlineBulletRegex = Regex("""(?:^|(?<=[\s.!?]))(?:[-*\u2022\u00B7\u25AA\u25E6]|\d+[.)])\s*""")
+    // Numbered markers are 1-2 digits followed by whitespace, and inline ones
+    // must follow sentence punctuation: "founded in 2015. It grew" is prose,
+    // not a list.
+    val bulletRegex = Regex("""^\s*(?:[-*\u2022\u00B7\u25AA\u25E6]\s*|\d{1,2}[.)]\s+)(.+)$""")
+    val inlineBulletRegex = Regex(
+        """(?:^|(?<=[\s.!?]))[-*\u2022\u00B7\u25AA\u25E6]\s*|(?:^|(?<=[.!?:]))\s{0,3}\d{1,2}[.)]\s+"""
+    )
     var insideBulletSection = false
 
     fun lastBulletLine(): SummaryDisplayLine? =
@@ -3477,7 +3507,7 @@ private fun normalizeSummaryTextForDisplay(text: String): String {
     var normalized = text
         .replace(Regex("""```(?:[\w-]+)?"""), "")
         .replace(Regex("""\r\n?"""), "\n")
-        .replace(Regex("""(?<=\S)\s+(?=(?:[-*\u00B7\u2022\u25AA\u25E6]|\d+[.)])\s+)"""), "\n")
+        .replace(Regex("""(?<=\S)\s+(?=[-*\u00B7\u2022\u25AA\u25E6]\s+)"""), "\n")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
         .replace("\u00E2\u20AC\u00A2", "\u2022")
@@ -3504,15 +3534,15 @@ private fun normalizeSummaryTextForDisplay(text: String): String {
 
     normalized = normalized
         .replace(
-            Regex("""(?<=[.!?])\s*(?=(?:[-*\u00B7\u2022\u25AA\u25E6]|\d+[.)])\s*)"""),
+            Regex("""(?<=[.!?])\s*(?=(?:[-*\u00B7\u2022\u25AA\u25E6]|\d{1,2}[.)]\s))"""),
             "\n"
         )
         .replace(
-            Regex("""(?m)^(\s*(?:[-*\u00B7\u2022\u25AA\u25E6]|\d+[.)]))(?=\S)"""),
+            Regex("""(?m)^(\s*[-*\u00B7\u2022\u25AA\u25E6])(?=\S)"""),
             "$1 "
         )
 
-    normalized = Regex("""(?<=\S)\s+(?=(?:[-*•·▪◦]|\d+[.)])\s+)""").replace(normalized, "\n")
+    normalized = Regex("""(?<=\S)\s+(?=[-*•·▪◦]\s+)""").replace(normalized, "\n")
         .replace(Regex("""\n{3,}"""), "\n\n")
         .trim()
 
@@ -5533,6 +5563,7 @@ private fun ReaderOptionsSection(
 ) {
     val context = LocalContext.current
     var voicePickerOpen by rememberSaveable { mutableStateOf(false) }
+    var enginePickerOpen by rememberSaveable { mutableStateOf(false) }
     val selectedVoiceOption = ttsController.availableVoices.firstOrNull { it.name == ttsController.selectedVoiceName }
     val currentVoiceLanguage = selectedVoiceOption?.languageLabel
         ?.takeIf { it.isNotBlank() }
@@ -5754,6 +5785,13 @@ private fun ReaderOptionsSection(
                             ) {
                                 Text(stringResource(R.string.options_voice_choose))
                             }
+                            OutlinedButton(
+                                onClick = { enginePickerOpen = true },
+                                enabled = !ttsController.isVoiceLoading && ttsController.availableEngines.isNotEmpty(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(stringResource(R.string.options_engine_choose))
+                            }
                             TextButton(
                                 onClick = onOpenSpeechSettings,
                                 modifier = Modifier.align(Alignment.Start)
@@ -5772,6 +5810,12 @@ private fun ReaderOptionsSection(
                             ) {
                                 Text(stringResource(R.string.options_voice_choose))
                             }
+                            OutlinedButton(
+                                onClick = { enginePickerOpen = true },
+                                enabled = !ttsController.isVoiceLoading && ttsController.availableEngines.isNotEmpty()
+                            ) {
+                                Text(stringResource(R.string.options_engine_choose))
+                            }
                             TextButton(onClick = onOpenSpeechSettings) {
                                 Text(stringResource(R.string.options_open_system_speech))
                             }
@@ -5781,6 +5825,54 @@ private fun ReaderOptionsSection(
             }
             }
         }
+    }
+
+    if (enginePickerOpen) {
+        AlertDialog(
+            onDismissRequest = { enginePickerOpen = false },
+            title = {
+                Text(stringResource(R.string.options_engine_picker_title))
+            },
+            text = {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                ) {
+                    item {
+                        VoiceOptionRow(
+                            title = stringResource(R.string.options_engine_default),
+                            detail = ttsController.defaultEngineLabel
+                                ?.let { stringResource(R.string.options_engine_default_detail_current, it) }
+                                ?: stringResource(R.string.options_engine_default_detail),
+                            selected = ttsController.selectedEnginePackage == null,
+                            onClick = {
+                                ttsController.selectEngine(null)
+                                enginePickerOpen = false
+                            }
+                        )
+                    }
+                    items(ttsController.availableEngines.size) { index ->
+                        val engineOption = ttsController.availableEngines[index]
+                        VoiceOptionRow(
+                            title = engineOption.label,
+                            detail = engineOption.packageName,
+                            selected = ttsController.selectedEnginePackage == engineOption.packageName,
+                            onClick = {
+                                ttsController.selectEngine(engineOption.packageName)
+                                enginePickerOpen = false
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { enginePickerOpen = false }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
+            }
+        )
     }
 
     if (voicePickerOpen) {
@@ -6298,10 +6390,6 @@ private class ReaderCleanupController(context: android.content.Context) {
         diagnosticsEnabled = enabled
     }
 
-    fun selectAccelerationMode(mode: ReaderCleanupAccelerationMode) {
-        settingsRepository.saveCleanupAccelerationMode(ReaderCleanupAccelerationMode.Cpu)
-    }
-
     fun selectInstalledModel(modelId: String) {
         val requestedInfo = modelRepository.installedModelInfo(modelId)
             ?: return
@@ -6477,6 +6565,15 @@ private class PdfTtsController(context: android.content.Context) {
     var currentEngineLabel by mutableStateOf<String?>(null)
         private set
 
+    var availableEngines by mutableStateOf<List<SpeechEngineOption>>(emptyList())
+        private set
+
+    var selectedEnginePackage by mutableStateOf(speechSettingsRepository.selectedEnginePackage())
+        private set
+
+    var defaultEngineLabel by mutableStateOf<String?>(null)
+        private set
+
     var isVoiceLoading by mutableStateOf(true)
         private set
 
@@ -6581,7 +6678,21 @@ private class PdfTtsController(context: android.content.Context) {
         voiceProbeTts = null
         previousProbe?.shutdown()
 
-        voiceProbeTts = TextToSpeech(appContext) { status ->
+        val installedEngines = queryInstalledSpeechEngines(appContext)
+        availableEngines = installedEngines
+        val savedEnginePackage = speechSettingsRepository.selectedEnginePackage()
+        val probeEnginePackage = resolveSelectedSpeechEnginePackage(
+            selectedPackage = savedEnginePackage,
+            installedEngines = installedEngines
+        )
+        if (savedEnginePackage != null && probeEnginePackage == null) {
+            speechSettingsRepository.saveSelectedEnginePackage(null)
+            speechSettingsRepository.saveSelectedVoiceName(null)
+            selectedVoiceName = null
+        }
+        selectedEnginePackage = probeEnginePackage
+
+        val initListener = TextToSpeech.OnInitListener { status ->
             val engine = voiceProbeTts
             if (status != TextToSpeech.SUCCESS || engine == null) {
                 scope.launch {
@@ -6589,16 +6700,26 @@ private class PdfTtsController(context: android.content.Context) {
                     currentEngineLabel = null
                     availableVoices = emptyList()
                 }
-                return@TextToSpeech
+                return@OnInitListener
             }
 
             scope.launch {
                 runCatching {
-                    currentEngineLabel = resolveTtsEngineLabel(engine.defaultEngine)
+                    defaultEngineLabel = resolveTtsEngineLabel(engine.defaultEngine)
+                    currentEngineLabel = resolveTtsEngineLabel(
+                        probeEnginePackage ?: engine.defaultEngine
+                    )
                     engine.setLanguage(java.util.Locale.getDefault())
                     val defaultLocale = java.util.Locale.getDefault()
                     val voices = engine.voices.orEmpty()
                         .filterNot { it.isNetworkConnectionRequired }
+                        .filter { voice ->
+                            isRelevantSpeechVoiceForHeuristics(
+                                voice = voice.toSpeechVoiceRankingInput(),
+                                defaultLanguage = defaultLocale.language,
+                                defaultCountry = defaultLocale.country
+                            )
+                        }
                         .sortedWith(
                             compareBy(
                                 speechVoiceComparatorForHeuristics(
@@ -6619,6 +6740,12 @@ private class PdfTtsController(context: android.content.Context) {
                 isVoiceLoading = false
             }
         }
+
+        voiceProbeTts = if (probeEnginePackage != null) {
+            TextToSpeech(appContext, initListener, probeEnginePackage)
+        } else {
+            TextToSpeech(appContext, initListener)
+        }
     }
 
     fun selectVoice(voiceName: String?) {
@@ -6630,6 +6757,21 @@ private class PdfTtsController(context: android.content.Context) {
         } else {
             appContext.getString(R.string.message_voice_selected)
         }
+    }
+
+    fun selectEngine(enginePackage: String?) {
+        if (enginePackage == selectedEnginePackage) {
+            return
+        }
+        speechSettingsRepository.saveSelectedEnginePackage(enginePackage)
+        // A voice belongs to its engine; the new engine starts in automatic
+        // best-quality mode.
+        speechSettingsRepository.saveSelectedVoiceName(null)
+        selectedEnginePackage = enginePackage
+        selectedVoiceName = null
+        ReaderPlaybackService.setEngine(appContext, enginePackage)
+        refreshVoices()
+        statusMessage = appContext.getString(R.string.message_engine_selected)
     }
 
     fun release() {

@@ -240,7 +240,11 @@ private val DOTTED_ACRONYM_REGEX =
 
 private val SENTENCE_BOUNDARY_PROTECTED_REGEXES = listOf(
     DOTTED_ACRONYM_REGEX,
-    Regex("""(?i)(?<![\p{L}\d])(?:e\.g|i\.e|etc|mr|mrs|ms|dr|prof|sr|jr|vs|no)\.(?![\p{L}\d])""")
+    // Lower-case dotted forms: "a.m.", "p.m.", "e.g.", "i.e.".
+    Regex("""(?<![\p{L}\d])(?:[a-z]\.){2,}(?![\p{L}\d])"""),
+    Regex(
+        """(?i)(?<![\p{L}\d])(?:e\.g|i\.e|ph\.d|m\.d|et al|etc|mr|mrs|ms|dr|prof|sr|jr|st|vs|no|fig|figs|eq|ref|refs|vol|pp|approx|cf|gen|gov|sen|rep|rev|lt|col|sgt|capt)\.(?![\p{L}\d])"""
+    )
 )
 
 private const val SENTENCE_BOUNDARY_PLACEHOLDER = '\u2024'

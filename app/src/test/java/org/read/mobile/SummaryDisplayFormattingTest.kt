@@ -72,6 +72,34 @@ class SummaryDisplayFormattingTest {
     }
 
     @Test
+    fun buildSummaryDisplayLinesForUi_keepsYearsAndVersionsInsideSentences() {
+        val lines = buildSummaryDisplayLinesForUi(
+            """
+            Overview:
+            The company was founded in 2015. It grew quickly and went public in 2021. Revenue then doubled with version 2.0.1 of the product.
+            """.trimIndent()
+        )
+
+        val text = lines.joinToString(" ") { it.text }
+        assertEquals(0, lines.count { it.kind == SummaryDisplayLineKind.Bullet })
+        org.junit.Assert.assertTrue(text, text.contains("founded in 2015. It grew quickly and went public in 2021."))
+        org.junit.Assert.assertTrue(text, text.contains("version 2.0.1"))
+    }
+
+    @Test
+    fun buildSummaryDisplayLinesForUi_splitsNumberedKeyPoints() {
+        val lines = buildSummaryDisplayLinesForUi(
+            """
+            Key points:
+            1. Sales rose in 2024. 2. Costs fell sharply. 3. Margins improved.
+            """.trimIndent()
+        )
+
+        val bulletLines = lines.filter { it.kind == SummaryDisplayLineKind.Bullet }
+        assertEquals(listOf("Sales rose in 2024.", "Costs fell sharply.", "Margins improved."), bulletLines.map { it.text })
+    }
+
+    @Test
     fun buildSummaryDisplayLinesForUi_handlesOnDeviceGluedBulletMarkers() {
         val lines = buildSummaryDisplayLinesForUi(
             """

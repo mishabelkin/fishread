@@ -281,6 +281,29 @@ class ReaderPlaybackTest {
     }
 
     @Test
+    fun buildSpeechSegments_keepsDecimalsUrlsAndAbbreviationsInsideOneSentence() {
+        val paragraph = "Revenue rose 3.5 percent to \$1.2 billion at 5 p.m. on Friday, " +
+            "according to example.com and Smith et al. in version 2.0. Another sentence follows."
+        val segments = buildSpeechSegments(listOf(ReaderBlock(ReaderBlockType.Paragraph, paragraph)))
+
+        assertEquals(2, segments.size)
+        assertTrue(segments[0].text.contains("3.5 percent to \$1.2 billion at 5 p.m. on Friday"))
+        assertTrue(segments[0].text.contains("example.com and Smith et al. in version 2.0"))
+        assertTrue(segments[1].text.startsWith("Another sentence"))
+    }
+
+    @Test
+    fun buildSpeechSegments_packsShortClausesOfALongSentence() {
+        val paragraph = "In 2024, the agency counted 1,234 cases, which was up from 987, and, " +
+            "at 10:30 on most weekdays, officials said the queue " + "kept growing ".repeat(25) + "until spring."
+        val segments = buildSpeechSegments(listOf(ReaderBlock(ReaderBlockType.Paragraph, paragraph)))
+
+        assertTrue(segments.all { it.text.length <= 300 })
+        assertTrue(segments.first().text.contains("1,234 cases, which was up from 987"))
+        assertTrue(segments.none { it.text == "In 2024," })
+    }
+
+    @Test
     fun buildSpeechSegments_splitsLongSentenceIntoSmallFollowChunks() {
         val paragraph = (
             "This unusually long sentence keeps adding details about the same idea without ending " +

@@ -465,6 +465,44 @@ class ArticleChromeClassifierTest {
         assertEquals(ArticleChromeDecisionType.SKIP_INLINE_CHROME, chip.type)
     }
 
+    @Test
+    fun hasSubstantialArticleBodyAhead_acceptsOneLongClosingParagraph() {
+        val blocks = listOf(
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "The final paragraph carries the conclusion of the investigation and explains why officials ultimately decided against filing further charges after the independent review was completed."
+            )
+        )
+
+        assertTrue(hasSubstantialArticleBodyAhead(blocks, 0) { it })
+    }
+
+    @Test
+    fun hasSubstantialArticleBodyAhead_rejectsRelatedHeadlineAndDeck() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Heading, "Inside the Battle Over AI Talent"),
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "The competition for researchers has intensified across the technology industry as companies spend billions of dollars to secure experienced teams."
+            )
+        )
+
+        assertTrue(!hasSubstantialArticleBodyAhead(blocks, 0) { it })
+    }
+
+    @Test
+    fun hasSubstantialArticleBodyAhead_neverCrossesCopyrightFooter() {
+        val blocks = listOf(
+            ReaderBlock(ReaderBlockType.Paragraph, "Copyright 2026 Example Media. All rights reserved."),
+            ReaderBlock(
+                ReaderBlockType.Paragraph,
+                "This long recirculated paragraph appears after the footer and must never be interpreted as a continuation of the article body under any circumstances."
+            )
+        )
+
+        assertTrue(!hasSubstantialArticleBodyAhead(blocks, 0) { it })
+    }
+
     companion object {
         private const val WSJ_SOURCE =
             "https://www.wsj.com/tech/ai/white-house-opposes-anthropics-plan-dc281ab5"

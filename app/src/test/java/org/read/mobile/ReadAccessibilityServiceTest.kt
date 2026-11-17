@@ -69,6 +69,10 @@ class ReadAccessibilityServiceTest {
         assertTrue(looksLikeBrowserPackage("org.mozilla.firefox"))
         assertTrue(looksLikeBrowserPackage("com.microsoft.emmx"))
         assertFalse(looksLikeBrowserPackage("org.read.mobile"))
+        assertTrue(looksLikeBrowserPackage("com.sec.android.app.sbrowser"))
+        assertTrue(looksLikeBrowserPackage("com.brave.browser"))
+        assertFalse(looksLikeBrowserPackage("com.example.knowledgebase"))
+        assertFalse(looksLikeBrowserPackage("org.cooperative.bank"))
     }
 
     @Test

@@ -1,6 +1,8 @@
 package org.read.mobile
 
 import android.content.Context
+import android.content.Intent
+import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 import java.util.Locale
 
@@ -11,12 +13,48 @@ data class SpeechVoiceOption(
     val languageLabel: String
 )
 
+data class SpeechEngineOption(
+    val packageName: String,
+    val label: String
+)
+
 internal const val DEFAULT_READER_SPEED = 1.0f
 internal const val MIN_READER_SPEED = 0.6f
 internal const val MAX_READER_SPEED = 3.0f
 
 internal fun normalizeReaderSpeed(speed: Float): Float =
     speed.coerceIn(MIN_READER_SPEED, MAX_READER_SPEED)
+
+internal fun queryInstalledSpeechEngines(context: Context): List<SpeechEngineOption> {
+    val packageManager = context.applicationContext.packageManager
+    val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+    return runCatching {
+        packageManager.queryIntentServices(intent, 0)
+            .mapNotNull { resolveInfo ->
+                val serviceInfo = resolveInfo.serviceInfo ?: return@mapNotNull null
+                val packageName = serviceInfo.packageName?.takeIf { it.isNotBlank() }
+                    ?: return@mapNotNull null
+                SpeechEngineOption(
+                    packageName = packageName,
+                    label = resolveInfo.loadLabel(packageManager).toString()
+                        .takeIf { it.isNotBlank() }
+                        ?: packageName
+                )
+            }
+            .distinctBy { it.packageName }
+            .sortedBy { it.label.lowercase(Locale.getDefault()) }
+    }.getOrDefault(emptyList())
+}
+
+internal fun resolveSelectedSpeechEnginePackage(
+    selectedPackage: String?,
+    installedEngines: List<SpeechEngineOption>
+): String? {
+    val normalized = selectedPackage?.takeIf { it.isNotBlank() } ?: return null
+    return normalized.takeIf { selected ->
+        installedEngines.any { it.packageName == selected }
+    }
+}
 
 class SpeechSettingsRepository(context: Context) {
     private val prefs = context.applicationContext
@@ -25,11 +63,33 @@ class SpeechSettingsRepository(context: Context) {
     fun selectedVoiceName(): String? =
         prefs.getString(KEY_SELECTED_VOICE_NAME, null)?.takeIf { it.isNotBlank() }
 
+    // null = the system default TTS engine. A non-null package confines speech
+    // to that engine for THIS app only — it never touches the system-wide
+    // default engine setting.
+    fun selectedEnginePackage(): String? =
+        prefs.getString(KEY_SELECTED_ENGINE_PACKAGE, null)?.takeIf { it.isNotBlank() }
+
+    fun saveSelectedEnginePackage(enginePackage: String?) {
+        val editor = prefs.edit()
+        if (enginePackage.isNullOrBlank()) {
+            editor.remove(KEY_SELECTED_ENGINE_PACKAGE)
+        } else {
+            editor.putString(KEY_SELECTED_ENGINE_PACKAGE, enginePackage)
+        }
+        editor.commit()
+    }
+
     fun selectedSpeed(): Float =
         normalizeReaderSpeed(prefs.getFloat(KEY_SELECTED_SPEED, DEFAULT_READER_SPEED))
 
     fun saveSelectedVoiceName(voiceName: String?) {
-        prefs.edit().putString(KEY_SELECTED_VOICE_NAME, voiceName).commit()
+        val editor = prefs.edit()
+        if (voiceName.isNullOrBlank()) {
+            editor.remove(KEY_SELECTED_VOICE_NAME)
+        } else {
+            editor.putString(KEY_SELECTED_VOICE_NAME, voiceName)
+        }
+        editor.commit()
     }
 
     fun saveSelectedSpeed(speed: Float) {
@@ -39,6 +99,7 @@ class SpeechSettingsRepository(context: Context) {
     companion object {
         private const val KEY_SELECTED_VOICE_NAME = "selected_voice_name"
         private const val KEY_SELECTED_SPEED = "selected_speed"
+        private const val KEY_SELECTED_ENGINE_PACKAGE = "selected_engine_package"
     }
 }
 
@@ -71,7 +132,7 @@ internal fun Voice.toSpeechVoiceOption(): SpeechVoiceOption {
         name = name,
         label = buildString {
             append(localeLabel.ifBlank { "Voice" })
-            val normalizedName = name.substringAfterLast('/').substringAfterLast('-')
+            val normalizedName = distinctiveVoiceNameTail(name)
             if (normalizedName.isNotBlank() && !localeLabel.contains(normalizedName, ignoreCase = true)) {
                 append(" \u2022 ")
                 append(normalizedName.replace('_', ' '))
@@ -80,4 +141,23 @@ internal fun Voice.toSpeechVoiceOption(): SpeechVoiceOption {
         detail = detailParts.joinToString(" \u2022 "),
         languageLabel = localeLabel
     )
+}
+
+// Piper-style voice names end in a generic tier word ("alba-medium",
+// "ryan-medium"); a label built from the last token alone would render every
+// such voice identically. Keep the preceding speaker token in that case.
+private val GENERIC_VOICE_NAME_TAILS = setOf("local", "network", "low", "medium", "high", "x_low")
+
+internal fun distinctiveVoiceNameTail(voiceName: String): String {
+    val raw = voiceName.substringAfterLast('/')
+    val tail = raw.substringAfterLast('-')
+    if (tail.lowercase(Locale.US) !in GENERIC_VOICE_NAME_TAILS) {
+        return tail
+    }
+    val preceding = raw.removeSuffix("-$tail").substringAfterLast('-')
+    return if (preceding.isNotBlank() && !preceding.equals(tail, ignoreCase = true)) {
+        "$preceding $tail"
+    } else {
+        tail
+    }
 }

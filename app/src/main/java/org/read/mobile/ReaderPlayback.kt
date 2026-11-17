@@ -534,6 +534,11 @@ private data class SpeechSlice(
     val endOffset: Int
 )
 
+// A sentence ends at . ! ? (or an ellipsis) only when whitespace or the end of
+// the text follows, optionally after closing quotes/brackets. "3.5", "$1.2",
+// "example.com" and "v2.0" therefore stay inside one sentence.
+private val SPEECH_SENTENCE_END_REGEX = Regex("""[.!?…]+["'”’)\]]*(?=\s|$)""")
+
 private fun splitParagraphForSpeech(
     text: String,
     maxChunkLength: Int = MAX_SPEECH_SEGMENT_CHARS
@@ -543,11 +548,21 @@ private fun splitParagraphForSpeech(
         return emptyList()
     }
 
+    // The protected copy has the same length as `normalized`, so match ranges map
+    // directly back onto the original text.
     val protectedNormalized = protectSentenceBoundariesInAbbreviations(normalized)
-    val sentencePattern = Regex("[^.!?]+[.!?]?")
-    val sentences = sentencePattern.findAll(protectedNormalized)
-        .mapNotNull { match ->
-            val rawSlice = normalized.substring(match.range.first, match.range.last + 1)
+    val sentenceRanges = mutableListOf<IntRange>()
+    var sentenceStart = 0
+    SPEECH_SENTENCE_END_REGEX.findAll(protectedNormalized).forEach { match ->
+        sentenceRanges += sentenceStart until match.range.last + 1
+        sentenceStart = match.range.last + 1
+    }
+    if (sentenceStart < normalized.length) {
+        sentenceRanges += sentenceStart until normalized.length
+    }
+    val sentences = sentenceRanges
+        .mapNotNull { range ->
+            val rawSlice = normalized.substring(range.first, range.last + 1)
             val sentenceText = rawSlice.trim()
             if (sentenceText.isBlank()) {
                 null
@@ -556,12 +571,11 @@ private fun splitParagraphForSpeech(
                 val trailingTrimmedLength = rawSlice.trimEnd().length
                 SpeechSlice(
                     text = sentenceText,
-                    startOffset = match.range.first + leadingTrim,
-                    endOffset = match.range.first + trailingTrimmedLength
+                    startOffset = range.first + leadingTrim,
+                    endOffset = range.first + trailingTrimmedLength
                 )
             }
         }
-        .toList()
 
     if (sentences.isEmpty()) {
         return listOf(
@@ -616,7 +630,27 @@ private fun splitOversizedSentence(
         return splitSpeechSliceByLength(sentence, maxChunkLength)
     }
 
-    return clauses.flatMap { clause ->
+    // Re-pack clauses greedily up to the length limit: emitting every comma
+    // clause on its own made "1,234" and "10:30" into separate utterances and
+    // put a pause after each short clause.
+    val packed = mutableListOf<SpeechSlice>()
+    clauses.forEach { clause ->
+        val previous = packed.lastOrNull()
+        if (previous != null && clause.endOffset - previous.startOffset <= maxChunkLength) {
+            packed[packed.lastIndex] = SpeechSlice(
+                text = sentence.text.substring(
+                    previous.startOffset - sentence.startOffset,
+                    clause.endOffset - sentence.startOffset
+                ),
+                startOffset = previous.startOffset,
+                endOffset = clause.endOffset
+            )
+        } else {
+            packed += clause
+        }
+    }
+
+    return packed.flatMap { clause ->
         if (clause.text.length > maxChunkLength) {
             splitSpeechSliceByLength(clause, maxChunkLength)
         } else {

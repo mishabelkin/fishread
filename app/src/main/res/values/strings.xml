@@ -296,8 +296,14 @@
     <string name="options_voice_default_detail">Picks the highest-quality offline voice installed on this phone.</string>
     <string name="options_voice_choose">Choose voice</string>
     <string name="options_voice_picker_title">Choose a voice</string>
-    <string name="options_open_system_speech">Change engine</string>
-    <string name="options_voice_system_hint">Change the speech engine in Android settings.</string>
+    <string name="options_engine_choose">Change engine</string>
+    <string name="options_engine_picker_title">Choose a speech engine</string>
+    <string name="options_engine_default">System default engine</string>
+    <string name="options_engine_default_detail">Use the engine selected in Android settings.</string>
+    <string name="options_engine_default_detail_current">Currently %1$s</string>
+    <string name="message_engine_selected">Speech engine changed. Voices reloaded.</string>
+    <string name="options_open_system_speech">System speech settings</string>
+    <string name="options_voice_system_hint">Engine and voice choices apply only to Read!.</string>
     <string name="options_loading_voices">Loading voices...</string>
     <string name="options_no_voices">No voices found. Open Android settings to install one.</string>
     <string name="home_title">Open a PDF or article</string>

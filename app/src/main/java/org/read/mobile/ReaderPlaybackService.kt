@@ -113,10 +113,37 @@ class ReaderPlaybackService : MediaSessionService() {
                     .build()
             )
             .setOnAudioFocusChangeListener { focusChange ->
-                when (focusChange) {
-                    AudioManager.AUDIOFOCUS_LOSS,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        mainHandler.post { player?.pause() }
+                mainHandler.post {
+                    when (focusChange) {
+                        AudioManager.AUDIOFOCUS_LOSS -> {
+                            val wasWaitingForTransientLoss = pausedForTransientFocusLoss
+                            pausedForTransientFocusLoss = false
+                            if (player?.isPlaying == true) {
+                                player?.pause()
+                            } else if (wasWaitingForTransientLoss) {
+                                // Already paused but still foreground and holding
+                                // focus while waiting to resume: release both.
+                                stopForeground(Service.STOP_FOREGROUND_DETACH)
+                                abandonAudioFocus()
+                            }
+                        }
+                        // A call, assistant prompt or navigation instruction:
+                        // pause (speech cannot be ducked meaningfully) but keep
+                        // focus and the foreground so reading can resume.
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                            if (player?.isPlaying == true) {
+                                pausedForTransientFocusLoss = true
+                                keepForegroundOnNextPause = true
+                                player?.pause()
+                            }
+                        }
+                        AudioManager.AUDIOFOCUS_GAIN -> {
+                            if (pausedForTransientFocusLoss) {
+                                pausedForTransientFocusLoss = false
+                                player?.play()
+                            }
+                        }
                     }
                 }
             }
@@ -138,6 +165,13 @@ class ReaderPlaybackService : MediaSessionService() {
     private var hasSoftRetriedSpeechStart = false
     private var engineFreshlyInitialized = false
     private var ttsInitFailed = false
+    private var usingExplicitEngine = false
+    private var pausedForTransientFocusLoss = false
+    // Internal pauses (focus loss, engine rebind, startup recovery) resume
+    // automatically, possibly while the app is in the background. Leaving the
+    // foreground there would make the later startForeground() call illegal on
+    // Android 12+, so those pauses keep the service in the foreground.
+    private var keepForegroundOnNextPause = false
     private var utteranceSerial = 0L
     private val speechQueue = ArrayDeque<QueuedUtterance>()
     private var loadedDocumentId: String? = null
@@ -204,7 +238,11 @@ class ReaderPlaybackService : MediaSessionService() {
         ReaderPlaybackStore.setSpeed(speechSettingsRepository.selectedSpeed())
         latestPlaybackState = ReaderPlaybackStore.uiState.value
 
-        player = ExoPlayer.Builder(this).build().apply {
+        player = ExoPlayer.Builder(this)
+            // Headphones unplugged / Bluetooth dropped: pause instead of
+            // continuing to read aloud on the phone speaker.
+            .setHandleAudioBecomingNoisy(true)
+            .build().apply {
             setAudioAttributes(
                 Media3AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -216,7 +254,13 @@ class ReaderPlaybackService : MediaSessionService() {
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
                     if (isPlaying) {
-                        ensureForegroundNotification()
+                        keepForegroundOnNextPause = false
+                        pausedForTransientFocusLoss = false
+                        if (!ensureForegroundNotification()) {
+                            pause()
+                            ReaderPlaybackStore.setStatus("Tap play in Read! to resume reading.")
+                            return
+                        }
                         if (requestAudioFocus() != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
                             pause()
                             ReaderPlaybackStore.setStatus("Audio focus was not granted.")
@@ -236,9 +280,19 @@ class ReaderPlaybackService : MediaSessionService() {
                         currentUtterancePlaybackPlan = null
                         ReaderPlaybackStore.setSpeaking(false)
                         updateNotification()
-                        stopForeground(Service.STOP_FOREGROUND_DETACH)
                         releaseWakeLock()
-                        abandonAudioFocus()
+                        if (keepForegroundOnNextPause) {
+                            // Internal pause: stay foreground; keep audio focus
+                            // only when waiting for a transient loss to end.
+                            keepForegroundOnNextPause = false
+                            if (!pausedForTransientFocusLoss) {
+                                abandonAudioFocus()
+                            }
+                        } else {
+                            pausedForTransientFocusLoss = false
+                            stopForeground(Service.STOP_FOREGROUND_DETACH)
+                            abandonAudioFocus()
+                        }
                     }
                 }
 
@@ -249,6 +303,20 @@ class ReaderPlaybackService : MediaSessionService() {
         }
 
         sessionPlayer = object : ForwardingPlayer(player!!) {
+            // Pause from the lock screen, notification or a headset button is
+            // the user's choice and cancels a pending resume after a call.
+            override fun pause() {
+                pausedForTransientFocusLoss = false
+                super.pause()
+            }
+
+            override fun setPlayWhenReady(playWhenReady: Boolean) {
+                if (!playWhenReady) {
+                    pausedForTransientFocusLoss = false
+                }
+                super.setPlayWhenReady(playWhenReady)
+            }
+
             override fun getAvailableCommands(): Player.Commands {
                 return super.getAvailableCommands()
                     .buildUpon()
@@ -406,15 +474,34 @@ class ReaderPlaybackService : MediaSessionService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val result = super.onStartCommand(intent, flags, startId)
 
+        // The service must stay exported for media controllers, so any app can
+        // send it intents. Commands that change settings or position are only
+        // honoured with this process's token; another app could otherwise
+        // redirect every sentence to a TTS engine of its choosing.
+        val action = intent?.action
+        if (
+            action in TOKEN_GUARDED_ACTIONS &&
+            intent?.getStringExtra(EXTRA_COMMAND_TOKEN) != COMMAND_TOKEN
+        ) {
+            Log.w(TAG, "Ignoring $action without a valid in-app token")
+            return result
+        }
+
         when (intent?.action) {
             ACTION_PLAY -> handlePlayRequest()
-            ACTION_PAUSE -> player?.pause()
+            ACTION_PAUSE -> {
+                // An explicit pause cancels a pending resume after a call.
+                pausedForTransientFocusLoss = false
+                player?.pause()
+            }
             ACTION_SKIP_NEXT -> skipNext()
             ACTION_SKIP_PREVIOUS -> skipPrevious()
             ACTION_SPEED_DOWN -> updateSpeed(ReaderPlaybackStore.uiState.value.speed - 0.1f)
             ACTION_SPEED_UP -> updateSpeed(ReaderPlaybackStore.uiState.value.speed + 0.1f)
             ACTION_SET_SPEED -> {
-                val speed = intent.getFloatExtra(EXTRA_SPEED, ReaderPlaybackStore.uiState.value.speed)
+                val speed = normalizeReaderSpeed(
+                    intent.getFloatExtra(EXTRA_SPEED, ReaderPlaybackStore.uiState.value.speed)
+                )
                 player?.setPlaybackParameters(PlaybackParameters(speed))
             }
             ACTION_SET_VOICE -> {
@@ -426,6 +513,25 @@ class ReaderPlaybackService : MediaSessionService() {
                     tts?.stop()
                     playCurrentSegment()
                 }
+            }
+            ACTION_SET_ENGINE -> {
+                val enginePackage = intent.getStringExtra(EXTRA_ENGINE_PACKAGE)?.takeIf { it.isNotBlank() }
+                speechSettingsRepository.saveSelectedEnginePackage(enginePackage)
+                // A voice belongs to its engine; switching engines re-enters
+                // automatic best-quality selection on the new engine.
+                speechSettingsRepository.saveSelectedVoiceName(null)
+                Log.i(TAG, "Switching TTS engine to ${enginePackage ?: "system default"}")
+                if (player?.isPlaying == true) {
+                    // Pause (which clears utterance/queue state via the player
+                    // listener) and resume automatically once the new engine
+                    // finishes binding.
+                    pendingPlayAfterInit = true
+                    keepForegroundOnNextPause = true
+                    player?.pause()
+                }
+                ReaderPlaybackStore.markReady(false)
+                resetTtsEngine()
+                initializeTts()
             }
             ACTION_WARM_UP -> Unit
             ACTION_SEEK_TO_FRACTION -> {
@@ -473,8 +579,30 @@ class ReaderPlaybackService : MediaSessionService() {
         ReaderPlaybackStore.markReady(false)
     }
 
+    // A package can remain installed after it stops exposing a TTS service.
+    // Validate against the service catalog, not merely application presence.
+    private fun validatedSelectedEnginePackage(): String? {
+        val saved = speechSettingsRepository.selectedEnginePackage() ?: return null
+        val resolved = resolveSelectedSpeechEnginePackage(
+            selectedPackage = saved,
+            installedEngines = queryInstalledSpeechEngines(applicationContext)
+        )
+        if (resolved == null) {
+            Log.w(TAG, "Selected TTS engine $saved is unavailable; using system default")
+            speechSettingsRepository.saveSelectedEnginePackage(null)
+            speechSettingsRepository.saveSelectedVoiceName(null)
+            return null
+        }
+        return resolved
+    }
+
     private fun initializeTts() {
-        tts = TextToSpeech(applicationContext) { status ->
+        val enginePackage = validatedSelectedEnginePackage()
+        usingExplicitEngine = enginePackage != null
+        if (enginePackage != null) {
+            Log.i(TAG, "Binding TTS engine $enginePackage")
+        }
+        val initListener = TextToSpeech.OnInitListener { status ->
             mainHandler.post {
                 val engine = tts
                 if (status != TextToSpeech.SUCCESS || engine == null) {
@@ -621,6 +749,11 @@ class ReaderPlaybackService : MediaSessionService() {
                     handlePlayRequest(resetSpeechStartupRetry = false)
                 }
             }
+        }
+        tts = if (enginePackage != null) {
+            TextToSpeech(applicationContext, initListener, enginePackage)
+        } else {
+            TextToSpeech(applicationContext, initListener)
         }
     }
 
@@ -793,10 +926,17 @@ class ReaderPlaybackService : MediaSessionService() {
     private fun scheduleSpeechStartWatchdog(utteranceId: String) {
         speechStartWatchdogUtteranceId = utteranceId
         mainHandler.removeCallbacks(speechStartWatchdogRunnable)
-        val timeoutMs = if (engineFreshlyInitialized) {
-            FIRST_SPEECH_START_TIMEOUT_MS
+        // Explicitly selected engines may be neural engines (Kokoro/Piper) that
+        // legitimately take seconds to synthesize a fresh utterance.
+        val baseTimeoutMs = if (usingExplicitEngine) {
+            EXPLICIT_ENGINE_SPEECH_START_TIMEOUT_MS
         } else {
             SPEECH_START_TIMEOUT_MS
+        }
+        val timeoutMs = if (engineFreshlyInitialized) {
+            maxOf(baseTimeoutMs, FIRST_SPEECH_START_TIMEOUT_MS)
+        } else {
+            baseTimeoutMs
         }
         mainHandler.postDelayed(speechStartWatchdogRunnable, timeoutMs)
     }
@@ -849,6 +989,7 @@ class ReaderPlaybackService : MediaSessionService() {
         pendingPlayAfterInit = true
         ReaderPlaybackStore.markReady(false)
         ReaderPlaybackStore.setStatus("Retrying read aloud...")
+        keepForegroundOnNextPause = true
         player?.pause()
         resetTtsEngine()
         initializeTts()
@@ -1082,9 +1223,18 @@ class ReaderPlaybackService : MediaSessionService() {
             .build()
     }
 
-    private fun ensureForegroundNotification() {
-        val session = mediaSession ?: return
-        startForeground(NOTIFICATION_ID, buildMediaNotification(session))
+    // Returns false when the system refuses the foreground start (Android 12+
+    // forbids it from the background without an exemption); callers then stay
+    // paused instead of crashing the process.
+    private fun ensureForegroundNotification(): Boolean {
+        val session = mediaSession ?: return false
+        return try {
+            startForeground(NOTIFICATION_ID, buildMediaNotification(session))
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "startForeground was refused; staying paused", error)
+            false
+        }
     }
 
     private fun updateNotification() {
@@ -1121,18 +1271,35 @@ class ReaderPlaybackService : MediaSessionService() {
         private const val ACTION_SPEED_UP = "org.read.mobile.action.SPEED_UP"
         private const val ACTION_SET_SPEED = "org.read.mobile.action.SET_SPEED"
         private const val ACTION_SET_VOICE = "org.read.mobile.action.SET_VOICE"
+        private const val ACTION_SET_ENGINE = "org.read.mobile.action.SET_ENGINE"
         private const val ACTION_SEEK_TO_FRACTION = "org.read.mobile.action.SEEK_TO_FRACTION"
         private const val ACTION_SEEK_TO_INDEX = "org.read.mobile.action.SEEK_TO_INDEX"
         private const val EXTRA_SPEED = "speed"
         private const val EXTRA_VOICE_NAME = "voice_name"
+        private const val EXTRA_ENGINE_PACKAGE = "engine_package"
         private const val EXTRA_PROGRESS_FRACTION = "progress_fraction"
         private const val EXTRA_SEGMENT_INDEX = "segment_index"
+        private const val EXTRA_COMMAND_TOKEN = "org.read.mobile.extra.COMMAND_TOKEN"
+        // Random per process; only code running inside Read! can know it.
+        // Play/pause/speed stay unguarded: the media notification sends them
+        // and may outlive the process that created it.
+        private val COMMAND_TOKEN: String = java.util.UUID.randomUUID().toString()
+        private val TOKEN_GUARDED_ACTIONS = setOf(
+            ACTION_SET_ENGINE,
+            ACTION_SET_VOICE,
+            ACTION_SET_SPEED,
+            ACTION_SEEK_TO_FRACTION,
+            ACTION_SEEK_TO_INDEX,
+            ACTION_SKIP_NEXT,
+            ACTION_SKIP_PREVIOUS
+        )
         private const val ACTION_WARM_UP = "org.read.mobile.action.WARM_UP"
         private const val SILENCE_DURATION_US = 86_400_000_000L
         private const val LOGICAL_TIMELINE_DURATION_MS = 1_000_000L
         private const val NOT_READY_STATUS_GRACE_MS = 1_500L
         private const val SPEECH_START_TIMEOUT_MS = 2_500L
         private const val FIRST_SPEECH_START_TIMEOUT_MS = 6_500L
+        private const val EXPLICIT_ENGINE_SPEECH_START_TIMEOUT_MS = 8_000L
         private const val SPEECH_QUEUE_LOOKAHEAD = 2
         private const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L
         private const val WAKE_LOCK_REFRESH_MS = 10 * 60 * 1000L
@@ -1181,6 +1348,15 @@ class ReaderPlaybackService : MediaSessionService() {
             )
         }
 
+        fun setEngine(context: Context, enginePackage: String?) {
+            start(
+                context,
+                Intent(context, ReaderPlaybackService::class.java)
+                    .setAction(ACTION_SET_ENGINE)
+                    .putExtra(EXTRA_ENGINE_PACKAGE, enginePackage)
+            )
+        }
+
         fun seekToFraction(context: Context, fraction: Float) {
             start(
                 context,
@@ -1200,11 +1376,11 @@ class ReaderPlaybackService : MediaSessionService() {
         }
 
         private fun start(context: Context, intent: Intent) {
-            context.startService(intent)
+            context.startService(intent.putExtra(EXTRA_COMMAND_TOKEN, COMMAND_TOKEN))
         }
 
         private fun startForeground(context: Context, intent: Intent) {
-            ContextCompat.startForegroundService(context, intent)
+            ContextCompat.startForegroundService(context, intent.putExtra(EXTRA_COMMAND_TOKEN, COMMAND_TOKEN))
         }
     }
 }

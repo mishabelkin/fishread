@@ -22,6 +22,7 @@ import kotlin.math.roundToInt
 private const val SUMMARY_PROGRESS_ESTIMATE_MS = 120_000L
 private const val SUMMARY_PREPARING_PHASE_MS = 2_500L
 private const val OPEN_URL_LOG_TAG = "ReadOpenUrl"
+private val BARE_DOMAIN_URL_REGEX = Regex("""(?i)^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:[/?#]\S*)?$""")
 
 class PdfReaderViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application
@@ -321,7 +322,11 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 withContext(Dispatchers.IO) {
                     repository.saveDocumentCache(finalDocument)
-                    repository.rememberLastOpened(finalDocument)
+                    // Only refresh "last opened" if the user is still on this
+                    // document; otherwise the next launch would restore it.
+                    if (_uiState.value.document?.sourceLabel == finalDocument.sourceLabel) {
+                        repository.rememberLastOpened(finalDocument)
+                    }
                 }
                 progressJob.cancel()
                 SummaryDiagnosticsStore.clear()
@@ -395,12 +400,16 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         url: String,
         browserFallbackCapture: BrowserOpenFallbackCapture? = null
     ) {
-        val normalized = url.trim()
+        val trimmed = url.trim()
+        // "example.com/article" typed without a scheme is an https URL.
+        val normalized = if (BARE_DOMAIN_URL_REGEX.matches(trimmed)) "https://$trimmed" else trimmed
         if (normalized.isBlank()) {
             val message = app.getString(R.string.error_paste_url_first)
             _uiState.update {
                 it.copy(
-                    errorMessage = message,
+                    // An error card above an open document shifts every reader
+                    // index; with a document on screen the snackbar is enough.
+                    errorMessage = if (it.document == null) message else null,
                     snackbarMessage = message
                 )
             }
@@ -412,7 +421,7 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             val message = app.getString(R.string.error_only_http_https_urls)
             _uiState.update {
                 it.copy(
-                    errorMessage = message,
+                    errorMessage = if (it.document == null) message else null,
                     snackbarMessage = message
                 )
             }
@@ -835,6 +844,10 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                 requestOpenReaderScreen()
                 _uiState.update {
                     it.copy(
+                        // A superseded network open returns without touching
+                        // state, so this open must clear its spinner.
+                        isLoading = false,
+                        loadingMessage = "",
                         document = cachedDocument,
                         pendingBookmark = pendingBookmark,
                         errorMessage = null,
@@ -861,6 +874,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
             val message = app.getString(R.string.error_captured_text_not_cached)
             _uiState.update {
                 it.copy(
+                    isLoading = false,
+                    loadingMessage = "",
                     pendingBookmark = null,
                     errorMessage = message,
                     snackbarMessage = message
@@ -890,7 +905,9 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
 
             withContext(Dispatchers.IO) {
                 repository.saveDocumentCache(cleanedDocument)
-                repository.rememberLastOpened(cleanedDocument)
+                if (_uiState.value.document?.sourceLabel == cleanedDocument.sourceLabel) {
+                    repository.rememberLastOpened(cleanedDocument)
+                }
             }
 
             _uiState.update { state ->
