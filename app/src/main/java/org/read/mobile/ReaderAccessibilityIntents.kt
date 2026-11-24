@@ -15,6 +15,7 @@ object ReaderAccessibilityIntents {
     const val EXTRA_URL_FALLBACK_CAPTURED_TEXT = "org.read.mobile.extra.URL_FALLBACK_CAPTURED_TEXT"
     const val EXTRA_URL_FALLBACK_CAPTURED_TITLE = "org.read.mobile.extra.URL_FALLBACK_CAPTURED_TITLE"
     const val EXTRA_URL_FALLBACK_CAPTURED_SOURCE = "org.read.mobile.extra.URL_FALLBACK_CAPTURED_SOURCE"
+    const val EXTRA_AUTO_PLAY = "org.read.mobile.extra.AUTO_PLAY"
 
     private const val CAPTURED_TEXT_SCHEME = "read-capture"
 

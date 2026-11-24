@@ -11,6 +11,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
@@ -22,6 +25,9 @@ import kotlin.math.roundToInt
 private const val SUMMARY_PROGRESS_ESTIMATE_MS = 120_000L
 private const val SUMMARY_PREPARING_PHASE_MS = 2_500L
 private const val OPEN_URL_LOG_TAG = "ReadOpenUrl"
+private const val QUEUE_REMOTE_OPEN_BUDGET_MS = 45_000L
+private const val MAX_PREVIOUS_DOCUMENTS = 10
+private const val AUTO_PLAY_MAX_WAIT_MS = 120_000L
 private val BARE_DOMAIN_URL_REGEX = Regex("""(?i)^(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}(?:[/?#]\S*)?$""")
 
 class PdfReaderViewModel(application: Application) : AndroidViewModel(application) {
@@ -48,7 +54,164 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
 
     private fun isCurrentOpen(generation: Int): Boolean = generation == openGeneration
 
+    private val listeningQueueProvider: suspend (String) -> ReaderDocument? = { finishedSourceLabel ->
+        openNextFromReadingList(finishedSourceLabel)
+    }
+
+    override fun onCleared() {
+        if (ReaderListeningQueue.nextDocumentProvider === listeningQueueProvider) {
+            ReaderListeningQueue.nextDocumentProvider = null
+        }
+        super.onCleared()
+    }
+
+    // Called by the playback service when a document ends. Marks it done in
+    // "To read", opens the next unfinished item (cache first, then network),
+    // shows it, and returns it so the service can keep reading.
+    private suspend fun openNextFromReadingList(finishedSourceLabel: String): ReaderDocument? {
+        var readingList = _uiState.value.readingList
+        readingList.firstOrNull { it.sourceLabel == finishedSourceLabel && !it.isDone }?.let { finished ->
+            readingList = withContext(Dispatchers.IO) { repository.setReadingListDone(finished, true) }
+            _uiState.update { it.copy(readingList = readingList) }
+        }
+
+        for (candidate in nextReadingListCandidatesForHeuristics(readingList, finishedSourceLabel).take(3)) {
+            val document = loadDocumentForListeningQueue(candidate.sourceLabel) ?: continue
+            if (document.displayBlocks.isEmpty()) {
+                continue
+            }
+            val generation = beginDocumentOpen()
+            val history = persistOpenedDocument(document)
+            if (!isCurrentOpen(generation)) {
+                return null
+            }
+            requestOpenReaderScreen()
+            _uiState.update {
+                it.copy(
+                    isLoading = false,
+                    loadingMessage = "",
+                    document = document,
+                    pendingBookmark = null,
+                    errorMessage = null,
+                    snackbarMessage = app.getString(R.string.message_queue_now_reading, document.title),
+                    history = history
+                )
+            }
+            maybeStartBackgroundCleanup(document)
+            return document
+        }
+        return null
+    }
+
+    private suspend fun loadDocumentForListeningQueue(sourceLabel: String): ReaderDocument? {
+        withContext(Dispatchers.IO) { repository.loadUsableCachedDocumentForSource(sourceLabel) }
+            ?.let { return it }
+        return runCatching {
+            when {
+                sourceLabel.startsWith("http://") || sourceLabel.startsWith("https://") ->
+                    withTimeoutOrNull(QUEUE_REMOTE_OPEN_BUDGET_MS) {
+                        runInterruptible(Dispatchers.IO) { documentLoader.loadFromUrl(sourceLabel) }
+                    }
+                ReaderAccessibilityIntents.isCapturedTextSourceLabel(sourceLabel) -> null
+                else -> withContext(Dispatchers.IO) {
+                    documentLoader.loadFromUri(app.contentResolver, Uri.parse(sourceLabel))
+                }
+            }
+        }.onFailure { Log.w(OPEN_URL_LOG_TAG, "Queue could not open $sourceLabel", it) }
+            .getOrNull()
+            ?.also { document -> withContext(Dispatchers.IO) { repository.saveDocumentCache(document) } }
+    }
+
+    private var lastShownDocument: PreviousDocumentEntry? = null
+    private var pendingBackTargetSourceLabel: String? = null
+
+    // "Play now" bookkeeping: the open that must finish before reading starts,
+    // and the document that was on screen when it was requested (a re-capture
+    // of the same page publishes a new instance).
+    private var autoPlayGeneration = -1
+    private var autoPlayDocumentAtRequest: ReaderDocument? = null
+    private var autoPlayPlaysCurrent = false
+    private var autoPlayRequestedAtMs = 0L
+
+    // Call right after starting the open that "Play now" belongs to, or with
+    // playCurrent = true when the captured page is the document already open.
+    fun requestAutoPlay(playCurrent: Boolean) {
+        autoPlayGeneration = openGeneration
+        autoPlayDocumentAtRequest = _uiState.value.document
+        autoPlayPlaysCurrent = playCurrent
+        autoPlayRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+        _uiState.update { it.copy(autoPlayRequestId = it.autoPlayRequestId + 1L) }
+    }
+
+    // Returns the document to start reading once the requested open has put it
+    // on screen (consuming the request), or null while it is still loading.
+    fun takeAutoPlayDocument(): ReaderDocument? {
+        val state = _uiState.value
+        if (state.autoPlayRequestId == 0L || autoPlayRequestedAtMs == 0L) {
+            return null
+        }
+        if (android.os.SystemClock.elapsedRealtime() - autoPlayRequestedAtMs > AUTO_PLAY_MAX_WAIT_MS ||
+            autoPlayGeneration != openGeneration
+        ) {
+            // The open failed, timed out, or another open replaced it.
+            autoPlayRequestedAtMs = 0L
+            autoPlayDocumentAtRequest = null
+            return null
+        }
+        val document = state.document ?: return null
+        if (state.isLoading) {
+            return null
+        }
+        if (!autoPlayPlaysCurrent && document === autoPlayDocumentAtRequest) {
+            return null
+        }
+        autoPlayRequestedAtMs = 0L
+        autoPlayDocumentAtRequest = null
+        return document
+    }
+
     init {
+        ReaderListeningQueue.nextDocumentProvider = listeningQueueProvider
+        // "Play later" adds to the list from the accessibility service.
+        viewModelScope.launch {
+            ReadingListChanges.version.drop(1).collect {
+                val readingList = withContext(Dispatchers.IO) { repository.readingListEntries() }
+                _uiState.update { it.copy(readingList = readingList) }
+            }
+        }
+        // Every time a different document replaces the one on screen, remember
+        // the one left behind (unless this change IS a step back). Loading
+        // states (document == null) and in-place updates of the same document
+        // (cleanup, summary) do not count.
+        viewModelScope.launch {
+            _uiState
+                .map { it.document }
+                .distinctUntilChangedBy { it?.sourceLabel }
+                .collect { document ->
+                    if (document == null) {
+                        return@collect
+                    }
+                    val previous = lastShownDocument
+                    lastShownDocument = PreviousDocumentEntry(document.sourceLabel, document.title)
+                    if (previous == null || previous.sourceLabel == document.sourceLabel) {
+                        return@collect
+                    }
+                    if (pendingBackTargetSourceLabel == document.sourceLabel) {
+                        pendingBackTargetSourceLabel = null
+                        return@collect
+                    }
+                    pendingBackTargetSourceLabel = null
+                    _uiState.update { state ->
+                        state.copy(
+                            previousDocuments = (
+                                state.previousDocuments.filterNot {
+                                    it.sourceLabel == document.sourceLabel || it.sourceLabel == previous.sourceLabel
+                                } + previous
+                                ).takeLast(MAX_PREVIOUS_DOCUMENTS)
+                        )
+                    }
+                }
+        }
         // Startup restore parses the cached document JSON — off the main thread so
         // the first frame is not blocked behind disk I/O.
         viewModelScope.launch {
@@ -110,6 +273,21 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         } else {
             openCapturedText(text = normalized)
         }
+    }
+
+    // Return to the document that was open before the current one (opened
+    // from History, a bookmark, To read, a share...). Reading position comes
+    // back through the saved reading progress.
+    fun openPreviousDocument(contentResolver: ContentResolver) {
+        val target = _uiState.value.previousDocuments.lastOrNull() ?: return
+        _uiState.update { it.copy(previousDocuments = it.previousDocuments.dropLast(1)) }
+        pendingBackTargetSourceLabel = target.sourceLabel
+        openSourceLabel(
+            contentResolver = contentResolver,
+            sourceLabel = target.sourceLabel,
+            pendingBookmark = null,
+            cachedMessage = app.getString(R.string.message_returned_to_document, target.title)
+        )
     }
 
     fun openHistoryItem(contentResolver: ContentResolver, item: HistoryEntry) {

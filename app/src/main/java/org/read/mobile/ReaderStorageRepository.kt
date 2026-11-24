@@ -25,6 +25,9 @@ class ReaderStorageRepository(
     private val application: Application
 ) {
     companion object {
+        // Shared by every instance: the "Play later" capture writes the reading
+        // list from the accessibility service while the view model may too.
+        private val storageLock = Any()
         private const val MAX_CACHE_BYTES = 96L * 1024L * 1024L
         private const val MAX_CACHE_FILE_COUNT = 24
         private const val DOCUMENT_CACHE_SCHEMA_VERSION = 15
@@ -35,7 +38,6 @@ class ReaderStorageRepository(
         )
     }
 
-    private val storageLock = Any()
     private val historyPrefs = application.getSharedPreferences("pdf_reader_history", Context.MODE_PRIVATE)
     private val bookmarkPrefs = application.getSharedPreferences("pdf_reader_bookmarks", Context.MODE_PRIVATE)
     private val readingListPrefs = application.getSharedPreferences("pdf_reader_reading_list", Context.MODE_PRIVATE)
@@ -125,6 +127,8 @@ class ReaderStorageRepository(
             updated
         }
     }
+
+    fun readingListEntries(): List<ReadingListEntry> = withStorageLock { loadReadingList() }
 
     fun addDocumentToReadingList(document: ReaderDocument): List<ReadingListEntry> {
         return withStorageLock {

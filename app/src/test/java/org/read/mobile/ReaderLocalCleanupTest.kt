@@ -18,9 +18,9 @@ class ReaderLocalCleanupTest {
     }
 
     @Test
-    fun liteRtBackendKeysForMode_usesCpuOnlyFallbackOrder() {
+    fun liteRtBackendKeysForMode_triesGpuThenFallsBackToCpu() {
         assertEquals(
-            listOf("cpu"),
+            listOf("gpu", "cpu"),
             liteRtBackendKeysForMode(ReaderCleanupAccelerationMode.Auto)
         )
         assertEquals(
@@ -28,13 +28,25 @@ class ReaderLocalCleanupTest {
             liteRtBackendKeysForMode(ReaderCleanupAccelerationMode.Cpu)
         )
         assertEquals(
-            listOf("cpu"),
+            listOf("gpu"),
             liteRtBackendKeysForMode(ReaderCleanupAccelerationMode.Gpu)
         )
         assertEquals(
             listOf("cpu"),
             liteRtBackendKeysForMode(ReaderCleanupAccelerationMode.Npu)
         )
+    }
+
+    @Test
+    fun splitSummarySourceIntoChunks_keepsShortTextWholeAndSplitsOnParagraphs() {
+        assertEquals(listOf("short text"), splitSummarySourceIntoChunks("short text", 100))
+
+        val paragraphs = (1..10).map { index -> "Paragraph $index " + "x".repeat(30) }
+        val chunks = splitSummarySourceIntoChunks(paragraphs.joinToString("\n"), 100)
+
+        assertTrue(chunks.size > 1)
+        assertTrue(chunks.all { it.length <= 100 })
+        assertEquals(paragraphs, chunks.flatMap { it.split('\n') })
     }
 
     @Test

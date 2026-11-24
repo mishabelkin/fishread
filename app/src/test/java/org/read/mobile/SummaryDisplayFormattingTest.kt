@@ -87,6 +87,25 @@ class SummaryDisplayFormattingTest {
     }
 
     @Test
+    fun summarySpeechText_readsHeadingsAsCuesAndBulletsAsSentences() {
+        val spoken = summarySpeechText(
+            """
+            Overview:
+            The agency changed its rules
+
+            Key points:
+            - Prices rose in 2024
+            - Costs fell.
+            """.trimIndent()
+        )
+
+        assertEquals(
+            "Overview.\nThe agency changed its rules.\nKey points.\nPrices rose in 2024.\nCosts fell.",
+            spoken
+        )
+    }
+
+    @Test
     fun buildSummaryDisplayLinesForUi_splitsNumberedKeyPoints() {
         val lines = buildSummaryDisplayLinesForUi(
             """

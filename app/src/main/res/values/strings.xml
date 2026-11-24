@@ -64,6 +64,14 @@
 
     <string name="history_pdfs">PDFs</string>
     <string name="history_web_pages">Web pages</string>
+    <string name="history_group_today">Today</string>
+    <string name="history_group_yesterday">Yesterday</string>
+    <string name="history_group_this_week">This week</string>
+    <string name="history_group_earlier">Earlier</string>
+    <string name="history_pdf_label">PDF</string>
+    <string name="action_add_to_to_read">Add to To read</string>
+    <string name="action_remove_from_to_read">Remove from To read</string>
+    <string name="action_remove_from_history">Remove from history</string>
     <string name="action_open">Open</string>
     <string name="action_read">Read</string>
     <string name="action_history">History</string>
@@ -100,6 +108,9 @@
     <string name="action_pick_pdf">Pick a PDF</string>
     <string name="action_summarize">Summarize</string>
     <string name="action_refresh_summary">Refresh summary</string>
+    <string name="action_refresh_summary_short">Refresh</string>
+    <string name="action_view_report_short">Report</string>
+    <string name="action_share_report_short">Share</string>
     <string name="action_view_cleanup_report">View cleanup report</string>
     <string name="action_share_cleanup_report">Share cleanup report</string>
 
@@ -197,6 +208,16 @@
     <string name="reading_list_description">Saved documents for later.</string>
     <string name="reading_list_group_to_read">To read</string>
     <string name="reading_list_group_done">Done</string>
+    <string name="reading_list_added_ago">added %1$s</string>
+    <string name="label_open_now">Open now</string>
+    <string name="action_mark_done">Mark as done</string>
+    <string name="action_mark_not_done">Mark as not done</string>
+    <string name="action_clear_search">Clear search</string>
+    <string name="bookmark_search_placeholder">Search bookmarks</string>
+    <plurals name="bookmark_count">
+        <item quantity="one">%d bookmark</item>
+        <item quantity="other">%d bookmarks</item>
+    </plurals>
     <string name="reading_list_empty_title">Nothing in To read yet</string>
     <string name="reading_list_empty_description">Save a document to keep it here for later.</string>
 
@@ -332,6 +353,40 @@
     <string name="accessibility_service_description">Lets Read! capture visible text from other apps when you invoke the Android accessibility button.</string>
     <string name="accessibility_capture_no_text">Read! could not find enough visible text to capture on this screen.</string>
     <string name="accessibility_capture_in_progress">Read! is already gathering text from this screen.</string>
+    <string name="accessibility_menu_play_now">Play now</string>
+    <string name="accessibility_menu_play_later">Play later</string>
+    <string name="accessibility_saving_for_later">Saving to To read…</string>
+    <string name="accessibility_saved_for_later">Added to To read: %1$s</string>
+    <string name="accessibility_save_for_later_failed">Could not save this page for later</string>
+    <string name="content_desc_previous_sentence">Previous sentence</string>
+    <string name="content_desc_next_sentence">Next sentence</string>
+    <string name="content_desc_pause_reading">Pause reading</string>
+    <string name="content_desc_resume_reading">Resume reading</string>
     <string name="accessibility_capture_collecting">Read! is gathering more of the page...</string>
     <string name="accessibility_capture_opened">Captured text opened in Read!.</string>
+    <string name="options_queue_title">Continue with To read</string>
+    <string name="options_queue_detail">When a document finishes, mark it done and read the next unfinished item in To read.</string>
+    <string name="message_queue_opening_next">Opening the next article from To read…</string>
+    <string name="message_queue_now_reading">Now reading: %1$s</string>
+    <string name="options_pronunciations_title">Pronunciations</string>
+    <string name="options_pronunciations_detail">Words read aloud your way. Long-press a word in the reader to add one.</string>
+    <string name="options_pronunciation_rule_row">%1$s → %2$s</string>
+    <string name="action_pronunciation_add">Add pronunciation</string>
+    <string name="action_pronunciation_preview">Listen</string>
+    <string name="action_pronunciation_delete">Delete pronunciation for %1$s</string>
+    <string name="action_pronunciation_save">Save</string>
+    <string name="pronunciation_dialog_title">Fix pronunciation</string>
+    <string name="pronunciation_dialog_word">Word as written</string>
+    <string name="pronunciation_dialog_spoken_as">Say it as</string>
+    <string name="pronunciation_dialog_hint">Spell it the way it sounds, e.g. \"G P T four\" or \"kew ber NET eez\".</string>
+    <string name="message_pronunciation_saved">Pronunciation saved for %1$s.</string>
+    <string name="action_bookmark_here">Bookmark here</string>
+    <string name="action_remove_bookmark_here">Remove bookmark</string>
+    <string name="action_fix_pronunciation">Fix pronunciation</string>
+    <string name="action_fix_pronunciation_detail">Change how “%1$s” is read aloud</string>
+    <string name="action_back_to_previous_document">← %1$s</string>
+    <string name="message_returned_to_document">Back to %1$s</string>
+    <string name="action_listen_to_summary">Listen</string>
+    <string name="action_stop_summary_speech">Stop</string>
+    <string name="message_tts_engine_not_responding">The speech engine is not responding. Tap play to try again.</string>
 </resources>

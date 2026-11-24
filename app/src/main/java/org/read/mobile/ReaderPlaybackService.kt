@@ -35,11 +35,13 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal fun isActivePlaybackUtteranceForHeuristics(
     callbackUtteranceId: String?,
@@ -167,6 +169,8 @@ class ReaderPlaybackService : MediaSessionService() {
     private var ttsInitFailed = false
     private var usingExplicitEngine = false
     private var pausedForTransientFocusLoss = false
+    private var queueContinuationJob: Job? = null
+    private var ttsInitTimeoutRunnable: Runnable = Runnable { }
     // Internal pauses (focus loss, engine rebind, startup recovery) resume
     // automatically, possibly while the app is in the background. Leaving the
     // foreground there would make the later startForeground() call illegal on
@@ -236,6 +240,7 @@ class ReaderPlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         ReaderPlaybackStore.setSpeed(speechSettingsRepository.selectedSpeed())
+        UserPronunciationRules.set(speechSettingsRepository.pronunciationRules())
         latestPlaybackState = ReaderPlaybackStore.uiState.value
 
         player = ExoPlayer.Builder(this)
@@ -253,6 +258,7 @@ class ReaderPlaybackService : MediaSessionService() {
             repeatMode = Player.REPEAT_MODE_ONE
             addListener(object : Player.Listener {
                 override fun onIsPlayingChanged(isPlaying: Boolean) {
+                    ReaderPlaybackStore.setPlaying(isPlaying)
                     if (isPlaying) {
                         keepForegroundOnNextPause = false
                         pausedForTransientFocusLoss = false
@@ -271,6 +277,8 @@ class ReaderPlaybackService : MediaSessionService() {
                             playCurrentSegment()
                         }
                     } else {
+                        queueContinuationJob?.cancel()
+                        queueContinuationJob = null
                         cancelSpeechStartWatchdog()
                         currentUtteranceId?.let { canceledUtteranceId = it }
                         tts?.stop()
@@ -560,6 +568,7 @@ class ReaderPlaybackService : MediaSessionService() {
     override fun onDestroy() {
         super.onDestroy()
         mainHandler.removeCallbacks(wakeLockRefreshRunnable)
+        mainHandler.removeCallbacks(ttsInitTimeoutRunnable)
         cancelDelayedNotReadyStatus()
         cancelSpeechStartWatchdog()
         serviceScope.cancel()
@@ -576,6 +585,7 @@ class ReaderPlaybackService : MediaSessionService() {
         releaseWakeLock()
         abandonAudioFocus()
         ReaderPlaybackStore.setSpeaking(false)
+        ReaderPlaybackStore.setPlaying(false)
         ReaderPlaybackStore.markReady(false)
     }
 
@@ -713,8 +723,7 @@ class ReaderPlaybackService : MediaSessionService() {
                                 updateNotification()
                                 playCurrentSegment()
                             } else {
-                                ReaderPlaybackStore.setStatus("Finished reading.")
-                                player?.pause()
+                                handleDocumentFinished()
                             }
                         }
                     }
@@ -750,11 +759,25 @@ class ReaderPlaybackService : MediaSessionService() {
                 }
             }
         }
-        tts = if (enginePackage != null) {
+        val boundEngine = if (enginePackage != null) {
             TextToSpeech(applicationContext, initListener, enginePackage)
         } else {
             TextToSpeech(applicationContext, initListener)
         }
+        tts = boundEngine
+        // Some engines never deliver the init callback (crashed or hung engine
+        // process). Without this, isReady stays false forever and every play
+        // tap just waits again; marking the bind failed lets the next tap rebind.
+        mainHandler.removeCallbacks(ttsInitTimeoutRunnable)
+        ttsInitTimeoutRunnable = Runnable {
+            if (tts === boundEngine && !ReaderPlaybackStore.uiState.value.isReady) {
+                Log.e(TAG, "TTS engine did not finish binding within ${TTS_INIT_TIMEOUT_MS}ms")
+                ttsInitFailed = true
+                cancelDelayedNotReadyStatus()
+                ReaderPlaybackStore.setStatus(getString(R.string.message_tts_engine_not_responding))
+            }
+        }
+        mainHandler.postDelayed(ttsInitTimeoutRunnable, TTS_INIT_TIMEOUT_MS)
     }
 
     private fun handlePlayRequest(resetSpeechStartupRetry: Boolean = true) {
@@ -783,6 +806,15 @@ class ReaderPlaybackService : MediaSessionService() {
         cancelDelayedNotReadyStatus()
         if (!ReaderPlaybackStore.hasSegments()) {
             ReaderPlaybackStore.setStatus(getString(R.string.message_nothing_readable_to_play))
+            return
+        }
+
+        if (player?.isPlaying == true && currentUtteranceId == null && queueContinuationJob?.isActive != true) {
+            // Transport running but nothing queued in the engine (a lost
+            // callback, an engine that died mid-sentence): treat the tap as
+            // "start speaking again" instead of ignoring it.
+            Log.w(TAG, "Play tapped while playing silently; restarting the current sentence")
+            playCurrentSegment()
             return
         }
 
@@ -845,8 +877,7 @@ class ReaderPlaybackService : MediaSessionService() {
             if (ReaderPlaybackStore.advanceToNextSegment()) {
                 playCurrentSegment()
             } else {
-                ReaderPlaybackStore.setStatus("Finished reading.")
-                exoPlayer.pause()
+                handleDocumentFinished()
             }
             return
         }
@@ -912,6 +943,47 @@ class ReaderPlaybackService : MediaSessionService() {
         canceledUtteranceId = null
         updateNotification()
         tts?.let { topUpSpeechQueue(it) }
+    }
+
+    // End of a document. With "continue with To read" on and the app alive, the
+    // next unfinished item is opened and read without stopping: the silent
+    // transport keeps playing meanwhile, so the service stays in the
+    // foreground (screen off works) and a user pause cancels the hand-off.
+    private fun handleDocumentFinished() {
+        val finishedId = ReaderPlaybackStore.uiState.value.currentDocumentId
+        val provider = ReaderListeningQueue.nextDocumentProvider
+        if (finishedId == null || provider == null || !speechSettingsRepository.continueWithReadingList()) {
+            ReaderPlaybackStore.setStatus("Finished reading.")
+            player?.pause()
+            return
+        }
+
+        ReaderPlaybackStore.setStatus(getString(R.string.message_queue_opening_next))
+        queueContinuationJob?.cancel()
+        queueContinuationJob = serviceScope.launch {
+            val next = runCatching { provider(finishedId) }
+                .onFailure { Log.w(TAG, "Opening the next To read item failed", it) }
+                .getOrNull()
+            if (player?.isPlaying != true) {
+                return@launch
+            }
+            if (next == null || next.sourceLabel == finishedId || next.displayBlocks.isEmpty()) {
+                ReaderPlaybackStore.setStatus("Finished reading.")
+                player?.pause()
+                return@launch
+            }
+            Log.i(TAG, "Continuing with next To read item ${next.sourceLabel}")
+            // Segment building is linear in the document; keep it off the main thread.
+            withContext(Dispatchers.Default) {
+                ReaderPlaybackStore.loadDocument(next.sourceLabel, next.title, next.displayBlocks)
+            }
+            if (player?.isPlaying != true) {
+                return@launch
+            }
+            ReaderPlaybackStore.setStatus(getString(R.string.message_queue_now_reading, next.title))
+            updateNotification()
+            playCurrentSegment()
+        }
     }
 
     private fun scheduleDelayedNotReadyStatus() {
@@ -1299,6 +1371,7 @@ class ReaderPlaybackService : MediaSessionService() {
         private const val NOT_READY_STATUS_GRACE_MS = 1_500L
         private const val SPEECH_START_TIMEOUT_MS = 2_500L
         private const val FIRST_SPEECH_START_TIMEOUT_MS = 6_500L
+        private const val TTS_INIT_TIMEOUT_MS = 15_000L
         private const val EXPLICIT_ENGINE_SPEECH_START_TIMEOUT_MS = 8_000L
         private const val SPEECH_QUEUE_LOOKAHEAD = 2
         private const val WAKE_LOCK_TIMEOUT_MS = 15 * 60 * 1000L

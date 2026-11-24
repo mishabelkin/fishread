@@ -21,11 +21,20 @@ internal data class InstalledCleanupModelInfo(
     val lastModified: Long
 )
 
+private const val MODEL_COPY_FREE_SPACE_MARGIN_BYTES = 512L * 1024L * 1024L
+
 internal class LocalCleanupModelRepository(context: Context) {
     private val appContext = context.applicationContext
     private val contentResolver = appContext.contentResolver
     private val settingsRepository = ReaderCleanupSettingsRepository(appContext)
-    private val executionDir = File(appContext.cacheDir, "cleanup_model_exec").apply { mkdirs() }
+    // Not cacheDir: Android may clear the cache at any time, which forced a
+    // fresh multi-gigabyte copy of the model before the next summary.
+    private val executionDir = File(appContext.noBackupFilesDir, "cleanup_model_exec").apply { mkdirs() }
+
+    init {
+        // One-time cleanup of copies staged under the old cache location.
+        File(appContext.cacheDir, "cleanup_model_exec").takeIf { it.exists() }?.deleteRecursively()
+    }
 
     fun sharedModelFolderUri(): Uri? {
         return settingsRepository.sharedModelFolderUri()?.takeIf { it.isNotBlank() }?.let(Uri::parse)
@@ -136,12 +145,30 @@ internal class LocalCleanupModelRepository(context: Context) {
 
         val tempFile = File(targetFile.parentFile, "${targetFile.name}.part")
         tempFile.delete()
+        // Leave headroom so the copy cannot fill the phone's storage.
+        val requiredBytes = info.sizeBytes + MODEL_COPY_FREE_SPACE_MARGIN_BYTES
+        if (info.sizeBytes > 0 && executionDir.usableSpace < requiredBytes) {
+            val requiredGb = String.format(java.util.Locale.US, "%.1f", requiredBytes / (1024.0 * 1024 * 1024))
+            throw IllegalStateException(
+                "Not enough free storage to prepare the local model (needs about $requiredGb GB)."
+            )
+        }
         val sourceUri = Uri.parse(info.sourceUri)
-        contentResolver.openInputStream(sourceUri)?.use { input ->
-            tempFile.outputStream().use { output ->
-                input.copyTo(output)
-            }
-        } ?: throw IllegalArgumentException("Unable to read the selected shared model file.")
+        try {
+            contentResolver.openInputStream(sourceUri)?.use { input ->
+                tempFile.outputStream().use { output ->
+                    input.copyTo(output, bufferSize = 1024 * 1024)
+                }
+            } ?: throw IllegalArgumentException("Unable to read the selected shared model file.")
+        } catch (error: Throwable) {
+            // A failed or interrupted copy must not leave gigabytes behind.
+            tempFile.delete()
+            throw error
+        }
+        if (info.sizeBytes > 0 && tempFile.length() != info.sizeBytes) {
+            tempFile.delete()
+            throw IllegalStateException("The local model copy was incomplete. Try again.")
+        }
 
         if (tempFile.length() <= 0L) {
             tempFile.delete()

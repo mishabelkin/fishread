@@ -88,7 +88,11 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SettingsVoice
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -101,6 +105,13 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.BookmarkRemove
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -231,9 +242,15 @@ class MainActivity : ComponentActivity() {
             return
         }
 
+        val autoPlay = intent.getBooleanExtra(ReaderAccessibilityIntents.EXTRA_AUTO_PLAY, false)
+        // Consumed once: a recreated activity re-delivers getIntent().
+        intent.removeExtra(ReaderAccessibilityIntents.EXTRA_AUTO_PLAY)
         when (intent.action) {
             ReaderAccessibilityIntents.ACTION_OPEN_READER -> {
                 viewModel.requestOpenReaderScreen()
+                if (autoPlay) {
+                    viewModel.requestAutoPlay(playCurrent = true)
+                }
             }
 
             ReaderAccessibilityIntents.ACTION_BACKGROUND_READER -> {
@@ -248,6 +265,9 @@ class MainActivity : ComponentActivity() {
                         title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_TITLE),
                         sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_SOURCE)
                     )
+                    if (autoPlay) {
+                        viewModel.requestAutoPlay(playCurrent = false)
+                    }
                 }
             }
 
@@ -286,6 +306,9 @@ class MainActivity : ComponentActivity() {
                             url = uri.toString(),
                             browserFallbackCapture = browserFallbackCapture
                         )
+                        if (autoPlay) {
+                            viewModel.requestAutoPlay(playCurrent = false)
+                        }
                     }
                 }
             }
@@ -332,7 +355,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     val coroutineScope = rememberCoroutineScope()
     var currentScreen by rememberSaveable { mutableStateOf(if (uiState.document != null) "document" else "history") }
     var autoOpenedDocumentSourceLabel by rememberSaveable { mutableStateOf<String?>(null) }
-    var historyKindFilter by rememberSaveable { mutableStateOf(DocumentKind.PDF.name) }
+    // "" = follow the most recently opened document's type until the user picks a tab.
+    var historyKindFilter by rememberSaveable { mutableStateOf("") }
     val showDocument = currentScreen == "document"
     val showSkim = currentScreen == "skim"
     val showHistory = currentScreen == "history"
@@ -348,6 +372,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     var paperDetailsExpanded by rememberSaveable(uiState.document?.sourceLabel) { mutableStateOf(false) }
     var pendingCurrentJump by remember { mutableStateOf(false) }
     var pendingDocumentJumpBlockIndex by remember { mutableStateOf<Int?>(null) }
+    var readerLongPressTarget by remember { mutableStateOf<ReaderLongPressTarget?>(null) }
+    var pronunciationWordToFix by remember { mutableStateOf<String?>(null) }
     var accessibilityServiceEnabled by remember { mutableStateOf(isReadAccessibilityServiceEnabled(context)) }
     var visibleRange by remember { mutableStateOf<IntRange?>(null) }
     var firstVisibleAbsoluteIndex by remember { mutableStateOf(0) }
@@ -361,6 +387,13 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     // settings screen to the open document (or to History when nothing is
     // open). Only the reader itself, or History with no document, falls
     // through to the system default and leaves the app.
+    val backToPreviousDocument = !textSelectionMode &&
+        currentScreen == "document" &&
+        uiState.document != null &&
+        uiState.previousDocuments.isNotEmpty()
+    BackHandler(enabled = backToPreviousDocument) {
+        viewModel.openPreviousDocument(context.contentResolver)
+    }
     val backTargetScreen = when {
         textSelectionMode -> null
         currentScreen == "document" -> null
@@ -521,6 +554,15 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                 lastAutoFollowHandledAbsoluteIndex = -1
                 activeReadingLineMetrics = null
             }
+        }
+    }
+
+    LaunchedEffect(uiState.autoPlayRequestId, uiState.document, uiState.isLoading) {
+        if (uiState.autoPlayRequestId == 0L) {
+            return@LaunchedEffect
+        }
+        viewModel.takeAutoPlayDocument()?.let { document ->
+            ttsController.speak(document)
         }
     }
 
@@ -1008,6 +1050,14 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
                             ) {
                                 if (showDocument && uiState.document != null) {
+                                    uiState.previousDocuments.lastOrNull()?.let { previous ->
+                                        CompactHeaderAction(
+                                            stringResource(R.string.action_back_to_previous_document, previous.title.take(24))
+                                        ) {
+                                            textSelectionMode = false
+                                            viewModel.openPreviousDocument(context.contentResolver)
+                                        }
+                                    }
                                     CompactHeaderAction(
                                         if (textSelectionMode) stringResource(R.string.action_done)
                                         else stringResource(R.string.action_select)
@@ -1257,25 +1307,21 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                 if (showHistory) {
                 if (uiState.history.isEmpty()) {
                     item {
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(stringResource(R.string.history_empty_title), style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    stringResource(R.string.history_empty_description),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
+                        LibraryEmptyState(
+                            title = stringResource(R.string.history_empty_title),
+                            description = stringResource(R.string.history_empty_description)
+                        )
                     }
                 } else {
                     val pdfHistory = uiState.history.filter { it.kind == DocumentKind.PDF }
                     val webHistory = uiState.history.filter { it.kind == DocumentKind.WEB }
                     val bookmarksBySource = uiState.bookmarks.groupBy { it.sourceLabel }
                     val readingListBySource = uiState.readingList.associateBy { it.sourceLabel }
-                    val showingPdfHistory = historyKindFilter != DocumentKind.WEB.name
+                    val showingPdfHistory = when (historyKindFilter) {
+                        DocumentKind.PDF.name -> true
+                        DocumentKind.WEB.name -> false
+                        else -> uiState.history.maxByOrNull { it.openedAt }?.kind == DocumentKind.PDF
+                    }
                     val selectedHistoryItems = if (showingPdfHistory) pdfHistory else webHistory
                     val selectedHistoryTitle = if (showingPdfHistory) {
                         context.getString(R.string.history_pdfs)
@@ -1285,20 +1331,22 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                     if (uiState.history.isNotEmpty()) {
                         item {
-                            Card(modifier = Modifier.fillMaxWidth()) {
                                 Column(
-                                    modifier = Modifier.padding(16.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalArrangement = Arrangement.spacedBy(16.dp)
                                 ) {
                                     ReaderHistoryTypeSelector(
                                         selectedKind = if (showingPdfHistory) DocumentKind.PDF else DocumentKind.WEB,
-                                        onSelectKind = { historyKindFilter = it.name }
+                                        onSelectKind = { historyKindFilter = it.name },
+                                        pdfCount = pdfHistory.size,
+                                        webCount = webHistory.size
                                     )
                                     if (selectedHistoryItems.isEmpty()) {
                                         Text(
                                             stringResource(R.string.history_empty_kind, selectedHistoryTitle),
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
                                         )
                                     } else {
                                         ReaderHistorySection(
@@ -1327,7 +1375,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                         )
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -1337,16 +1384,14 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                 if (showReadingList) {
                 item {
-                    Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             if (uiState.readingList.isEmpty()) {
-                                Text(stringResource(R.string.reading_list_empty_title), style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    stringResource(R.string.reading_list_empty_description),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                LibraryEmptyState(
+                                    title = stringResource(R.string.reading_list_empty_title),
+                                    description = stringResource(R.string.reading_list_empty_description)
                                 )
                             } else {
                                 ReaderReadingListSection(
@@ -1363,7 +1408,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 )
                             }
                         }
-                    }
                 }
 
                     return@LazyColumn
@@ -1371,16 +1415,14 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                 if (showBookmarks) {
                 item {
-                    Card(modifier = Modifier.fillMaxWidth()) {
                         Column(
-                            modifier = Modifier.padding(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             if (uiState.bookmarks.isEmpty()) {
-                                Text(stringResource(R.string.bookmarks_empty_title), style = MaterialTheme.typography.titleMedium)
-                                Text(
-                                    stringResource(R.string.bookmarks_empty_description),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                LibraryEmptyState(
+                                    title = stringResource(R.string.bookmarks_empty_title),
+                                    description = stringResource(R.string.bookmarks_empty_description)
                                 )
                             } else {
                                 ReaderBookmarksSection(
@@ -1395,7 +1437,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 )
                             }
                         }
-                    }
                 }
 
                     return@LazyColumn
@@ -1496,6 +1537,10 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                         saved = currentReadingListItem != null,
                         onGenerateSummary = viewModel::generateSummaryForCurrentDocument,
                         onRefreshSummary = { viewModel.generateSummaryForCurrentDocument(forceRegenerate = true) },
+                        isSpeakingSummary = ttsController.isSpeakingSummary,
+                        onToggleListenToSummary = {
+                            document.summary?.text?.let(ttsController::toggleSummarySpeech)
+                        },
                         onToggleSaved = {
                             currentReadingListItem?.let(viewModel::removeReadingListItem)
                                 ?: viewModel.addDocumentToReadingList(document)
@@ -1644,6 +1689,10 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                         saved = currentReadingListItem != null,
                         onGenerateSummary = viewModel::generateSummaryForCurrentDocument,
                         onRefreshSummary = { viewModel.generateSummaryForCurrentDocument(forceRegenerate = true) },
+                        isSpeakingSummary = ttsController.isSpeakingSummary,
+                        onToggleListenToSummary = {
+                            document.summary?.text?.let(ttsController::toggleSummarySpeech)
+                        },
                         onToggleSaved = {
                             currentReadingListItem?.let(viewModel::removeReadingListItem)
                                 ?: viewModel.addDocumentToReadingList(document)
@@ -1705,19 +1754,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                     ttsController.speakFromBlockOffset(document, index, offset)
                                 },
                                 onLongClickOffset = { offset ->
-                                    buildBookmarkTargetForOffset(document, index, offset)?.let { target ->
-                                        findMatchingBookmark(
-                                            bookmarks = uiState.bookmarks,
-                                            sourceLabel = document.sourceLabel,
-                                            target = target
-                                        )?.let(viewModel::deleteBookmark)
-                                            ?: viewModel.addBookmark(
-                                                document = document,
-                                                blockIndex = target.blockIndex,
-                                                charOffset = target.charOffset,
-                                                snippet = target.snippet
-                                            )
-                                    }
+                                    readerLongPressTarget = readerLongPressTargetFor(index, block.text, offset)
                                 },
                                 onActiveLineMetricsChanged = if (isCurrentSpeechBlock) {
                                     { lineIndex, lineTop, lineBottom ->
@@ -1780,19 +1817,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 },
                                 onLongClickOffset = if (canStartReadingHere) {
                                     { offset ->
-                                        buildBookmarkTargetForOffset(document, index, offset)?.let { target ->
-                                            findMatchingBookmark(
-                                                bookmarks = uiState.bookmarks,
-                                                sourceLabel = document.sourceLabel,
-                                                target = target
-                                            )?.let(viewModel::deleteBookmark)
-                                                ?: viewModel.addBookmark(
-                                                    document = document,
-                                                    blockIndex = target.blockIndex,
-                                                    charOffset = target.charOffset,
-                                                    snippet = target.snippet
-                                                )
-                                        }
+                                        readerLongPressTarget = readerLongPressTargetFor(index, block.text, offset)
                                     }
                                 } else {
                                     null
@@ -1872,6 +1897,56 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
 
+    readerLongPressTarget?.let { target ->
+        val document = uiState.document
+        val bookmarkTarget = document?.let { buildBookmarkTargetForOffset(it, target.blockIndex, target.offset) }
+        val existingBookmark = if (document != null && bookmarkTarget != null) {
+            findMatchingBookmark(
+                bookmarks = uiState.bookmarks,
+                sourceLabel = document.sourceLabel,
+                target = bookmarkTarget
+            )
+        } else {
+            null
+        }
+        ReaderLongPressDialog(
+            word = target.word,
+            hasBookmark = existingBookmark != null,
+            onToggleBookmark = {
+                if (existingBookmark != null) {
+                    viewModel.deleteBookmark(existingBookmark)
+                } else if (document != null && bookmarkTarget != null) {
+                    viewModel.addBookmark(
+                        document = document,
+                        blockIndex = bookmarkTarget.blockIndex,
+                        charOffset = bookmarkTarget.charOffset,
+                        snippet = bookmarkTarget.snippet
+                    )
+                }
+                readerLongPressTarget = null
+            },
+            onFixPronunciation = {
+                pronunciationWordToFix = target.word
+                readerLongPressTarget = null
+            },
+            onDismiss = { readerLongPressTarget = null }
+        )
+    }
+
+    pronunciationWordToFix?.let { word ->
+        val existing = ttsController.pronunciationRules.firstOrNull { it.word == word }
+        PronunciationEditDialog(
+            initialWord = word,
+            initialSpokenAs = existing?.spokenAs.orEmpty(),
+            onPreview = ttsController::previewPronunciation,
+            onSave = { savedWord, spokenAs ->
+                ttsController.savePronunciationRule(savedWord, spokenAs)
+                pronunciationWordToFix = null
+            },
+            onDismiss = { pronunciationWordToFix = null }
+        )
+    }
+
     if (clearCacheDialogOpen) {
         val summaryText = cacheSummary?.let {
             context.getString(
@@ -1943,7 +2018,11 @@ private fun ListeningControlsBarHost(
         document = document,
         playbackActiveForDocument = playbackActiveForDocument,
         playbackHasSegments = playbackActiveForDocument && ttsController.hasSegments,
-        playbackIsSpeaking = playbackActiveForDocument && ttsController.isSpeaking,
+        // Pause whenever playback is running, not only while a sentence is
+        // audible: during engine start-up, a slow first sentence or loading the
+        // next "To read" item, the button used to show Play and ignore taps.
+        playbackIsSpeaking = playbackActiveForDocument &&
+            (ttsController.isSpeaking || ttsController.isPlaybackRunning),
         playbackProgressFraction = if (playbackActiveForDocument) ttsController.progressFraction else 0f,
         playbackProgressLabel = if (playbackActiveForDocument && ttsController.hasSegments) {
             ttsController.progressLabel
@@ -2604,6 +2683,28 @@ private fun CleanupReportMultilineValue(
     }
 }
 
+// Small text+icon action for the summary panel. Material buttons default to a
+// 40dp minimum height and labelLarge text, which looked oversized beside the
+// "Summary" heading; these stay 32dp tall with labelMedium text.
+@Composable
+private fun CompactSummaryAction(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true
+) {
+    TextButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.height(32.dp),
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
+        Spacer(modifier = Modifier.width(4.dp))
+        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+    }
+}
+
 @Composable
 private fun PaperDetailsCard(
     title: String,
@@ -2624,7 +2725,9 @@ private fun PaperDetailsCard(
     saved: Boolean,
     onGenerateSummary: (Boolean) -> Unit,
     onRefreshSummary: () -> Unit,
-    onToggleSaved: () -> Unit
+    onToggleSaved: () -> Unit,
+    isSpeakingSummary: Boolean = false,
+    onToggleListenToSummary: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var cleanupReportOpen by rememberSaveable(cleanupStatus?.summary, cleanupStatus?.report?.hashCode()) {
@@ -2659,7 +2762,7 @@ private fun PaperDetailsCard(
     val expandedSummaryActionLabel = if (summaryText.isNullOrBlank()) {
         stringResource(R.string.action_summarize)
     } else {
-        stringResource(R.string.action_refresh_summary)
+        stringResource(R.string.action_refresh_summary_short)
     }
     val openOrGenerateSummary = {
         if (!expanded) {
@@ -2914,18 +3017,32 @@ private fun PaperDetailsCard(
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSecondaryContainer
                                 )
-                                OutlinedButton(
-                                    onClick = {
-                                        if (summaryText.isNullOrBlank()) {
-                                            onGenerateSummary(false)
-                                        } else {
-                                            onRefreshSummary()
-                                        }
-                                    },
-                                    enabled = !isGeneratingSummary,
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(expandedSummaryActionLabel)
+                                    if (onToggleListenToSummary != null && !summaryText.isNullOrBlank() && !isGeneratingSummary) {
+                                        CompactSummaryAction(
+                                            icon = if (isSpeakingSummary) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                                            label = stringResource(
+                                                if (isSpeakingSummary) R.string.action_stop_summary_speech
+                                                else R.string.action_listen_to_summary
+                                            ),
+                                            onClick = onToggleListenToSummary
+                                        )
+                                    }
+                                    CompactSummaryAction(
+                                        icon = if (summaryText.isNullOrBlank()) Icons.Rounded.AutoAwesome else Icons.Rounded.Refresh,
+                                        label = expandedSummaryActionLabel,
+                                        enabled = !isGeneratingSummary,
+                                        onClick = {
+                                            if (summaryText.isNullOrBlank()) {
+                                                onGenerateSummary(false)
+                                            } else {
+                                                onRefreshSummary()
+                                            }
+                                        }
+                                    )
                                 }
                             }
                             summaryModelInfo?.let { info ->
@@ -2937,21 +3054,20 @@ private fun PaperDetailsCard(
                             }
                             cleanupStatus?.report?.let { _ ->
                                 Row(
-                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.offset(x = (-10).dp),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    TextButton(
-                                        onClick = { cleanupReportOpen = true },
-                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                                    ) {
-                                        Text(stringResource(R.string.action_view_cleanup_report))
-                                    }
-                                    TextButton(
-                                        onClick = { shareCleanupReport(context, cleanupStatus) },
-                                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                                    ) {
-                                        Text(stringResource(R.string.action_share_cleanup_report))
-                                    }
+                                    CompactSummaryAction(
+                                        icon = Icons.Rounded.Description,
+                                        label = stringResource(R.string.action_view_report_short),
+                                        onClick = { cleanupReportOpen = true }
+                                    )
+                                    CompactSummaryAction(
+                                        icon = Icons.Rounded.Share,
+                                        label = stringResource(R.string.action_share_report_short),
+                                        onClick = { shareCleanupReport(context, cleanupStatus) }
+                                    )
                                 }
                             }
                             if (!isGeneratingSummary && !summaryDurationLabel.isNullOrBlank()) {
@@ -3392,6 +3508,21 @@ private fun buildSummaryDisplayLines(text: String): List<SummaryDisplayLine> {
     }
 
     return lines
+}
+
+private const val SUMMARY_UTTERANCE_ID = "summary_speech"
+
+internal fun summarySpeechText(summaryText: String): String {
+    val sentences = buildSummaryDisplayLinesForUi(summaryText).mapNotNull { line ->
+        val text = line.text.trim()
+        when {
+            text.isBlank() -> null
+            line.kind == SummaryDisplayLineKind.Heading -> text.removeSuffix(":") + "."
+            text.last() in ".!?" -> text
+            else -> "$text."
+        }
+    }
+    return buildSpeechPlaybackPlan(sentences.joinToString("\n")).spokenText
 }
 
 internal fun buildSummaryDisplayLinesForUi(text: String): List<SummaryDisplayLine> {
@@ -5821,6 +5952,11 @@ private fun ReaderOptionsSection(
                             }
                         }
                     }
+
+                    HorizontalDivider()
+                    ListeningQueueSetting(ttsController)
+                    HorizontalDivider()
+                    PronunciationRulesSetting(ttsController)
                 }
             }
             }
@@ -5919,6 +6055,223 @@ private fun ReaderOptionsSection(
                 }
             }
         )
+    }
+}
+
+private data class ReaderLongPressTarget(
+    val blockIndex: Int,
+    val offset: Int,
+    val word: String?
+)
+
+private fun readerLongPressTargetFor(blockIndex: Int, blockText: String, offset: Int): ReaderLongPressTarget {
+    val word = wordRangeAtOffset(blockText, offset)?.let { range ->
+        blockText.substring(range.first, range.last + 1)
+    }
+    return ReaderLongPressTarget(blockIndex = blockIndex, offset = offset, word = word)
+}
+
+@Composable
+private fun ListeningQueueSetting(ttsController: PdfTtsController) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(stringResource(R.string.options_queue_title), style = MaterialTheme.typography.titleMedium)
+            Text(
+                stringResource(R.string.options_queue_detail),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = ttsController.continueWithReadingList,
+            onCheckedChange = ttsController::updateContinueWithReadingList
+        )
+    }
+}
+
+@Composable
+private fun PronunciationRulesSetting(ttsController: PdfTtsController) {
+    var editingRule by remember { mutableStateOf<PronunciationRule?>(null) }
+    var addDialogOpen by rememberSaveable { mutableStateOf(false) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(stringResource(R.string.options_pronunciations_title), style = MaterialTheme.typography.titleMedium)
+        Text(
+            stringResource(R.string.options_pronunciations_detail),
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        ttsController.pronunciationRules.sortedBy { it.word.lowercase() }.forEach { rule ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { editingRule = rule },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    stringResource(R.string.options_pronunciation_rule_row, rule.word, rule.spokenAs),
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = { ttsController.previewPronunciation(rule.spokenAs) }) {
+                    Icon(
+                        Icons.Rounded.PlayArrow,
+                        contentDescription = stringResource(R.string.action_pronunciation_preview)
+                    )
+                }
+                IconButton(onClick = { ttsController.removePronunciationRule(rule) }) {
+                    Icon(
+                        Icons.Rounded.Delete,
+                        contentDescription = stringResource(R.string.action_pronunciation_delete, rule.word)
+                    )
+                }
+            }
+        }
+        OutlinedButton(onClick = { addDialogOpen = true }) {
+            Text(stringResource(R.string.action_pronunciation_add))
+        }
+    }
+
+    if (addDialogOpen) {
+        PronunciationEditDialog(
+            initialWord = "",
+            initialSpokenAs = "",
+            onPreview = ttsController::previewPronunciation,
+            onSave = { word, spokenAs ->
+                ttsController.savePronunciationRule(word, spokenAs)
+                addDialogOpen = false
+            },
+            onDismiss = { addDialogOpen = false }
+        )
+    }
+    editingRule?.let { rule ->
+        PronunciationEditDialog(
+            initialWord = rule.word,
+            initialSpokenAs = rule.spokenAs,
+            onPreview = ttsController::previewPronunciation,
+            onSave = { word, spokenAs ->
+                if (word.trim() != rule.word) {
+                    ttsController.removePronunciationRule(rule)
+                }
+                ttsController.savePronunciationRule(word, spokenAs)
+                editingRule = null
+            },
+            onDismiss = { editingRule = null }
+        )
+    }
+}
+
+@Composable
+private fun PronunciationEditDialog(
+    initialWord: String,
+    initialSpokenAs: String,
+    onPreview: (String) -> Unit,
+    onSave: (word: String, spokenAs: String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var word by rememberSaveable(initialWord) { mutableStateOf(initialWord) }
+    var spokenAs by rememberSaveable(initialWord, initialSpokenAs) {
+        mutableStateOf(initialSpokenAs.ifBlank { initialWord })
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.pronunciation_dialog_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = word,
+                    onValueChange = { word = it },
+                    label = { Text(stringResource(R.string.pronunciation_dialog_word)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = spokenAs,
+                    onValueChange = { spokenAs = it },
+                    label = { Text(stringResource(R.string.pronunciation_dialog_spoken_as)) },
+                    supportingText = { Text(stringResource(R.string.pronunciation_dialog_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                TextButton(onClick = { onPreview(spokenAs) }, enabled = spokenAs.isNotBlank()) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_pronunciation_preview))
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(word, spokenAs) },
+                enabled = word.isNotBlank() && spokenAs.isNotBlank()
+            ) {
+                Text(stringResource(R.string.action_pronunciation_save))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel))
+            }
+        }
+    )
+}
+
+// Long-press on reader text: bookmark the spot, or fix how the word under the
+// finger is pronounced. A menu (rather than an instant bookmark) also stops
+// accidental bookmarks while scrolling.
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReaderLongPressDialog(
+    word: String?,
+    hasBookmark: Boolean,
+    onToggleBookmark: () -> Unit,
+    onFixPronunciation: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
+        Column(modifier = Modifier.padding(bottom = 24.dp)) {
+            if (word != null) {
+                Text(
+                    text = word,
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)
+                )
+            }
+            ListItem(
+                headlineContent = {
+                    Text(
+                        stringResource(
+                            if (hasBookmark) R.string.action_remove_bookmark_here else R.string.action_bookmark_here
+                        )
+                    )
+                },
+                leadingContent = {
+                    Icon(
+                        if (hasBookmark) Icons.Rounded.BookmarkRemove else Icons.Rounded.BookmarkAdd,
+                        contentDescription = null
+                    )
+                },
+                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                modifier = Modifier.clickable(onClick = onToggleBookmark)
+            )
+            if (word != null) {
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.action_fix_pronunciation)) },
+                    supportingContent = { Text(stringResource(R.string.action_fix_pronunciation_detail, word)) },
+                    leadingContent = { Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onFixPronunciation)
+                )
+            }
+        }
     }
 }
 
@@ -6529,6 +6882,9 @@ private class PdfTtsController(context: android.content.Context) {
     var isSpeaking by mutableStateOf(false)
         private set
 
+    var isPlaybackRunning by mutableStateOf(false)
+        private set
+
     var hasSegments by mutableStateOf(false)
         private set
 
@@ -6574,6 +6930,106 @@ private class PdfTtsController(context: android.content.Context) {
     var defaultEngineLabel by mutableStateOf<String?>(null)
         private set
 
+    var continueWithReadingList by mutableStateOf(speechSettingsRepository.continueWithReadingList())
+        private set
+
+    var pronunciationRules by mutableStateOf(speechSettingsRepository.pronunciationRules())
+        private set
+
+    fun updateContinueWithReadingList(enabled: Boolean) {
+        speechSettingsRepository.saveContinueWithReadingList(enabled)
+        continueWithReadingList = enabled
+    }
+
+    // Adding a rule for a word that already has one replaces it.
+    fun savePronunciationRule(word: String, spokenAs: String) {
+        val trimmedWord = word.trim()
+        val trimmedSpoken = spokenAs.trim()
+        if (trimmedWord.isBlank() || trimmedSpoken.isBlank()) {
+            return
+        }
+        val updated = pronunciationRules.filterNot { it.word == trimmedWord } +
+            PronunciationRule(trimmedWord, trimmedSpoken)
+        speechSettingsRepository.savePronunciationRules(updated)
+        pronunciationRules = updated
+        statusMessage = appContext.getString(R.string.message_pronunciation_saved, trimmedWord)
+    }
+
+    fun removePronunciationRule(rule: PronunciationRule) {
+        val updated = pronunciationRules.filterNot { it == rule }
+        speechSettingsRepository.savePronunciationRules(updated)
+        pronunciationRules = updated
+    }
+
+    var isSpeakingSummary by mutableStateOf(false)
+        private set
+
+    // Reads a summary aloud through the voice engine already bound for the
+    // options screen, with the selected voice, speed and pronunciation fixes.
+    // The article is paused first so two voices never overlap.
+    fun toggleSummarySpeech(summaryText: String) {
+        if (isSpeakingSummary) {
+            stopSummarySpeech()
+            return
+        }
+        val engine = voiceProbeTts ?: return
+        val spokenText = summarySpeechText(summaryText).takeIf { it.isNotBlank() } ?: return
+        if (isSpeaking) {
+            ReaderPlaybackService.pause(appContext)
+        }
+        runCatching {
+            selectedVoiceName?.let { name ->
+                engine.voices?.firstOrNull { it.name == name }?.let(engine::setVoice)
+            }
+            engine.setSpeechRate(speed)
+            engine.setOnUtteranceProgressListener(object : android.speech.tts.UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == SUMMARY_UTTERANCE_ID) {
+                        scope.launch { isSpeakingSummary = false }
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == SUMMARY_UTTERANCE_ID) {
+                        scope.launch { isSpeakingSummary = false }
+                    }
+                }
+
+                override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                    if (utteranceId == SUMMARY_UTTERANCE_ID) {
+                        scope.launch { isSpeakingSummary = false }
+                    }
+                }
+            })
+            val result = engine.speak(spokenText, TextToSpeech.QUEUE_FLUSH, null, SUMMARY_UTTERANCE_ID)
+            isSpeakingSummary = result == TextToSpeech.SUCCESS
+        }
+    }
+
+    fun stopSummarySpeech() {
+        if (isSpeakingSummary) {
+            runCatching { voiceProbeTts?.stop() }
+            isSpeakingSummary = false
+        }
+    }
+
+    // Speaks a sample through the same engine the reader uses, so the user can
+    // tune the spelling ("kew-bur-NET-eez") before saving.
+    fun previewPronunciation(text: String) {
+        val sample = text.trim().takeIf { it.isNotBlank() } ?: return
+        val engine = voiceProbeTts ?: return
+        runCatching {
+            selectedVoiceName?.let { name ->
+                engine.voices?.firstOrNull { it.name == name }?.let(engine::setVoice)
+            }
+            engine.setSpeechRate(speed)
+            engine.speak(sample, TextToSpeech.QUEUE_FLUSH, null, "pronunciation_preview")
+        }
+    }
+
     var isVoiceLoading by mutableStateOf(true)
         private set
 
@@ -6591,6 +7047,7 @@ private class PdfTtsController(context: android.content.Context) {
                 playbackDocumentId = state.currentDocumentId
                 isReady = state.isReady
                 isSpeaking = state.isSpeaking
+                isPlaybackRunning = state.isPlaying
                 hasSegments = state.hasSegments
                 speed = state.speed
                 statusMessage = state.statusMessage
@@ -6609,7 +7066,10 @@ private class PdfTtsController(context: android.content.Context) {
             return
         }
 
-        if (currentDocumentId != null && currentDocumentId != documentId && isSpeaking) {
+        // The listening queue switches documents inside the service; when the
+        // screen catches up with that document it must not pause playback.
+        val alreadyPlayingThisDocument = ReaderPlaybackStore.uiState.value.currentDocumentId == documentId
+        if (currentDocumentId != null && currentDocumentId != documentId && isSpeaking && !alreadyPlayingThisDocument) {
             ReaderPlaybackService.pause(appContext)
         }
 
@@ -6625,6 +7085,7 @@ private class PdfTtsController(context: android.content.Context) {
     }
 
     fun speak(document: ReaderDocument) {
+        stopSummarySpeech()
         if (document.displayBlocks.isEmpty()) {
             statusMessage = appContext.getString(R.string.message_nothing_readable_to_play)
             return
@@ -6634,6 +7095,7 @@ private class PdfTtsController(context: android.content.Context) {
     }
 
     fun speakFromBlockOffset(document: ReaderDocument, blockIndex: Int, charOffset: Int) {
+        stopSummarySpeech()
         ensureLoadedDocument(document)
         ReaderPlaybackService.seekToSegment(
             context = appContext,

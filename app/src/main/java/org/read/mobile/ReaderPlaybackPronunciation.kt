@@ -55,7 +55,8 @@ internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciati
         return emptyList()
     }
 
-    val hints = mutableListOf<SpeechPronunciationHint>()
+    // The user's own fixes take priority over the built-in rules.
+    val hints = UserPronunciationRules.hints(text).toMutableList()
 
     fun overlaps(start: Int, end: Int): Boolean =
         hints.any { start < it.end && end > it.start }

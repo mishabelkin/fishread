@@ -9,6 +9,10 @@ data class PlaybackUiState(
     val currentTitle: String = "Read!",
     val isReady: Boolean = false,
     val isSpeaking: Boolean = false,
+    // The player intends to play (transport running). Differs from isSpeaking
+    // while an utterance is starting, the engine is binding, or the next "To
+    // read" item is loading; the UI must offer Pause in those states too.
+    val isPlaying: Boolean = false,
     val hasSegments: Boolean = false,
     val speed: Float = 1.0f,
     val currentSegmentIndex: Int = 0,
@@ -120,6 +124,10 @@ object ReaderPlaybackStore {
 
     fun setSpeaking(speaking: Boolean) {
         _uiState.update { it.copy(isSpeaking = speaking) }
+    }
+
+    fun setPlaying(playing: Boolean) {
+        _uiState.update { it.copy(isPlaying = playing) }
     }
 
     fun setStatus(message: String?) {

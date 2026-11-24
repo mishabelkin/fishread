@@ -475,6 +475,15 @@ class ReadAccessibilityService : AccessibilityService() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
+    private val playbackMenu by lazy {
+        AccessibilityPlaybackMenu(
+            context = this,
+            handler = mainHandler,
+            onPlayNow = { captureActiveWindowIntoRead(CaptureMode.PLAY_NOW) },
+            onPlayLater = { captureActiveWindowIntoRead(CaptureMode.PLAY_LATER) }
+        )
+    }
+    private var captureMode = CaptureMode.OPEN
     private var activeCaptureSession: AccessibilityCaptureSession? = null
     private var lastTrackedBrowserUrl: TrackedBrowserUrl? = null
     private var lastBrowserUrlTrackAttemptAtMs: Long = 0L
@@ -501,21 +510,25 @@ class ReadAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         unregisterAccessibilityButtonCallbackIfSupported()
+        playbackMenu.dismiss()
         hideCollectingOverlay()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         unregisterAccessibilityButtonCallbackIfSupported()
+        playbackMenu.dismiss()
         hideCollectingOverlay()
         return super.onUnbind(intent)
     }
 
-    private fun captureActiveWindowIntoRead() {
+    private fun captureActiveWindowIntoRead(mode: CaptureMode = CaptureMode.OPEN) {
         if (activeCaptureSession != null) {
             showToast(getString(R.string.accessibility_capture_in_progress))
             return
         }
+        captureMode = mode
+        val saveForLater = mode == CaptureMode.PLAY_LATER
 
         val root = rootInActiveWindow
         if (root?.packageName?.toString() == packageName) {
@@ -525,8 +538,8 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val playbackState = ReaderPlaybackStore.uiState.value
         if (root == null) {
-            if (shouldResumeExistingReaderSession(playbackState)) {
-                startActivity(ReaderAccessibilityIntents.createOpenReaderIntent(this))
+            if (!saveForLater && shouldResumeExistingReaderSession(playbackState)) {
+                deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
                 return
             }
             showToast(getString(R.string.accessibility_capture_no_text))
@@ -545,8 +558,8 @@ class ReadAccessibilityService : AccessibilityService() {
             currentPageSignature = activePageSignature
         )
 
-        if (currentUrl != null && shouldReopenReaderForCurrentUrl(playbackState, currentUrl)) {
-            startActivity(ReaderAccessibilityIntents.createOpenReaderIntent(this))
+        if (currentUrl != null && !saveForLater && shouldReopenReaderForCurrentUrl(playbackState, currentUrl)) {
+            deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
             return
         }
 
@@ -572,7 +585,7 @@ class ReadAccessibilityService : AccessibilityService() {
                     "Opening browser URL with fallback backup for $currentUrl; backupChars=${browserFallbackCapture?.text?.length ?: 0}"
                 )
                 initialScrollTarget?.recycle()
-                startActivity(
+                deliverCaptureResult(
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = currentUrl,
@@ -592,7 +605,7 @@ class ReadAccessibilityService : AccessibilityService() {
                     LOG_TAG,
                     "Opening browser URL without scroll target for $currentUrl; backupChars=${browserFallbackCapture?.text?.length ?: 0}"
                 )
-                startActivity(
+                deliverCaptureResult(
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = currentUrl,
@@ -627,8 +640,8 @@ class ReadAccessibilityService : AccessibilityService() {
             return
         }
 
-        if (shouldResumeExistingReaderSession(playbackState)) {
-            startActivity(ReaderAccessibilityIntents.createOpenReaderIntent(this))
+        if (!saveForLater && shouldResumeExistingReaderSession(playbackState)) {
+            deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
             return
         }
 
@@ -995,7 +1008,7 @@ class ReadAccessibilityService : AccessibilityService() {
                     LOG_TAG,
                     "Capture too thin for $fallbackUrl (${capturedText.length} chars); opening URL with capture backup"
                 )
-                startActivity(
+                deliverCaptureResult(
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = fallbackUrl,
@@ -1012,7 +1025,7 @@ class ReadAccessibilityService : AccessibilityService() {
         hideCollectingOverlay()
 
         val title = openBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
-        startActivity(
+        deliverCaptureResult(
             ReaderAccessibilityIntents.createOpenCapturedTextIntent(
                 context = this,
                 text = capturedText,
@@ -1020,6 +1033,63 @@ class ReadAccessibilityService : AccessibilityService() {
                 sourceLabel = session.sourceLabel
             )
         )
+    }
+
+    // Every capture ends here. Open (the plain tap inside Read!) and "Play now"
+    // hand the page to Read!; "Play later" saves it to "To read" in the
+    // background so the user stays in the browser.
+    private fun deliverCaptureResult(intent: Intent) {
+        val mode = captureMode
+        captureMode = CaptureMode.OPEN
+        if (mode != CaptureMode.PLAY_LATER) {
+            if (mode == CaptureMode.PLAY_NOW) {
+                intent.putExtra(ReaderAccessibilityIntents.EXTRA_AUTO_PLAY, true)
+            }
+            startActivity(intent)
+            return
+        }
+        val onSaved: (ReaderDocument?) -> Unit = { document ->
+            showToast(
+                if (document != null) {
+                    getString(R.string.accessibility_saved_for_later, document.title)
+                } else {
+                    getString(R.string.accessibility_save_for_later_failed)
+                }
+            )
+        }
+        when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val url = intent.dataString
+                if (url.isNullOrBlank()) {
+                    onSaved(null)
+                    return
+                }
+                val fallbackCapture = normalizeBrowserOpenFallbackCapture(
+                    text = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT),
+                    title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TITLE),
+                    sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_SOURCE),
+                    url = url
+                )
+                showToast(getString(R.string.accessibility_saving_for_later))
+                ReaderSaveForLater.saveUrl(this, url, fallbackCapture, onSaved)
+            }
+            ReaderAccessibilityIntents.ACTION_OPEN_CAPTURED_TEXT -> {
+                val text = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_TEXT)?.trim()
+                if (text.isNullOrBlank()) {
+                    onSaved(null)
+                    return
+                }
+                showToast(getString(R.string.accessibility_saving_for_later))
+                ReaderSaveForLater.saveText(
+                    context = this,
+                    text = text,
+                    title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_TITLE),
+                    sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_SOURCE),
+                    onDone = onSaved
+                )
+            }
+            else -> onSaved(null)
+        }
     }
 
     private fun buildImmediateBrowserFallbackCapture(
@@ -1442,11 +1512,51 @@ class ReadAccessibilityService : AccessibilityService() {
 
         accessibilityButtonCallback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
             override fun onClicked(controller: AccessibilityButtonController) {
-                captureActiveWindowIntoRead()
+                onAccessibilityButtonTapped()
             }
         }.also { callback ->
             accessibilityButtonController.registerAccessibilityButtonCallback(callback, mainHandler)
         }
+    }
+
+    // While Read! is reading aloud, a tap outside Read! opens the menu (playback
+    // controls plus "Play now" / "Play later" for the page). Otherwise the tap
+    // captures the page straight away, as it always did. A second tap closes
+    // the menu.
+    private fun onAccessibilityButtonTapped() {
+        when {
+            playbackMenu.isShowing -> playbackMenu.dismiss()
+            playbackMenu.wasJustDismissed() -> Unit
+            // Inside Read! itself the in-app player already has these controls.
+            rootInActiveWindow?.packageName?.toString() == packageName -> captureActiveWindowIntoRead()
+            // On the home screen there is no page to capture: just open Read!.
+            isHomeScreen(rootInActiveWindow?.packageName?.toString()) -> openReadApp()
+            activeCaptureSession != null -> showToast(getString(R.string.accessibility_capture_in_progress))
+            playbackMenu.shouldOpen() -> playbackMenu.show()
+            else -> captureActiveWindowIntoRead()
+        }
+    }
+
+    private fun isHomeScreen(activePackage: String?): Boolean {
+        if (activePackage.isNullOrBlank()) {
+            return false
+        }
+        val homePackage = runCatching {
+            packageManager.resolveActivity(
+                Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                android.content.pm.PackageManager.MATCH_DEFAULT_ONLY
+            )?.activityInfo?.packageName
+        }.getOrNull()
+        return activePackage == homePackage
+    }
+
+    // Brings Read! to the front as the user left it (like tapping its icon).
+    private fun openReadApp() {
+        val launch = packageManager.getLaunchIntentForPackage(packageName)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            ?: ReaderAccessibilityIntents.createOpenReaderIntent(this)
+        runCatching { startActivity(launch) }
+            .onFailure { Log.w(LOG_TAG, "Could not open Read! from the home screen", it) }
     }
 
     private fun unregisterAccessibilityButtonCallbackIfSupported() {

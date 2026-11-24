@@ -16,10 +16,15 @@ data class PdfReaderUiState(
     val history: List<HistoryEntry> = emptyList(),
     val bookmarks: List<BookmarkEntry> = emptyList(),
     val readingList: List<ReadingListEntry> = emptyList(),
+    // Documents the user moved away from in this session, most recent last.
+    val previousDocuments: List<PreviousDocumentEntry> = emptyList(),
     val pendingBookmark: BookmarkEntry? = null,
     val errorMessage: String? = null,
     val snackbarMessage: String? = null,
-    val openReaderScreenRequestId: Long = 0L
+    val openReaderScreenRequestId: Long = 0L,
+    // Set by "Play now" from the accessibility-button menu: start reading as
+    // soon as the captured page is on screen.
+    val autoPlayRequestId: Long = 0L
 )
 
 data class ReaderDocument(
@@ -112,6 +117,11 @@ data class HistoryEntry(
     val kind: DocumentKind,
     val sourceLabel: String,
     val openedAt: Long
+)
+
+data class PreviousDocumentEntry(
+    val sourceLabel: String,
+    val title: String
 )
 
 data class ReadingListEntry(

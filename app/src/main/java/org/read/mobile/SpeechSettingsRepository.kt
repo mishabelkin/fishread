@@ -79,6 +79,24 @@ class SpeechSettingsRepository(context: Context) {
         editor.commit()
     }
 
+    // Continue with the next unfinished "To read" item when a document ends.
+    fun continueWithReadingList(): Boolean =
+        prefs.getBoolean(KEY_CONTINUE_WITH_READING_LIST, true)
+
+    fun saveContinueWithReadingList(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CONTINUE_WITH_READING_LIST, enabled).apply()
+    }
+
+    fun pronunciationRules(): List<PronunciationRule> =
+        pronunciationRulesFromJson(prefs.getString(KEY_PRONUNCIATION_RULES, null))
+
+    // Also updates the in-memory rules used for speech, so a fix applies from
+    // the next sentence on.
+    fun savePronunciationRules(rules: List<PronunciationRule>) {
+        prefs.edit().putString(KEY_PRONUNCIATION_RULES, pronunciationRulesToJson(rules)).apply()
+        UserPronunciationRules.set(rules)
+    }
+
     fun selectedSpeed(): Float =
         normalizeReaderSpeed(prefs.getFloat(KEY_SELECTED_SPEED, DEFAULT_READER_SPEED))
 
@@ -100,6 +118,8 @@ class SpeechSettingsRepository(context: Context) {
         private const val KEY_SELECTED_VOICE_NAME = "selected_voice_name"
         private const val KEY_SELECTED_SPEED = "selected_speed"
         private const val KEY_SELECTED_ENGINE_PACKAGE = "selected_engine_package"
+        private const val KEY_CONTINUE_WITH_READING_LIST = "continue_with_reading_list"
+        private const val KEY_PRONUNCIATION_RULES = "pronunciation_rules"
     }
 }
 

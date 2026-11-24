@@ -1,8 +1,11 @@
 package org.read.mobile
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import com.google.ai.edge.litertlm.Backend as LiteRtBackend
 import com.google.ai.edge.litertlm.Backend.CPU as LiteRtCpuBackend
+import com.google.ai.edge.litertlm.Backend.GPU as LiteRtGpuBackend
 import com.google.ai.edge.litertlm.Conversation as LiteRtConversation
 import com.google.ai.edge.litertlm.Content.Text as LiteRtTextContent
 import com.google.ai.edge.litertlm.ConversationConfig as LiteRtConversationConfig
@@ -28,7 +31,7 @@ import java.util.concurrent.TimeoutException
 import java.util.zip.ZipFile
 
 internal const val READER_CLEANUP_PROMPT_VERSION = 11
-internal const val READER_SUMMARY_PROMPT_VERSION = 2
+internal const val READER_SUMMARY_PROMPT_VERSION = 3
 private const val TARGET_CLEANUP_CHUNK_CHARS = 1100
 private const val TARGET_PDF_CLEANUP_CHUNK_CHARS = 1300
 private const val MAX_CLEANUP_CHUNK_PARAGRAPHS = 3
@@ -36,12 +39,21 @@ private const val MAX_PDF_CLEANUP_CHUNK_PARAGRAPHS = 3
 private const val CLEANUP_RESPONSE_BREAK = "<READ_PARAGRAPH_BREAK>"
 internal const val CLEANUP_DROP_PARAGRAPH = "<READ_DROP_PARAGRAPH>"
 private const val GEMMA_CLEANUP_MAX_TOKENS = 1024
-private const val LITERTLM_CLEANUP_MAX_NUM_TOKENS = 4096
+// Context window (input + output). 8192 lets a ~4,500-token chunk plus the
+// prompt and summary fit in one pass; longer documents are summarised in parts.
+private const val LITERTLM_CLEANUP_MAX_NUM_TOKENS = 8192
+// ~4 characters per token: keeps each summary pass well inside the window.
+private const val SUMMARY_CHUNK_CHARS = 18_000
+// Beyond this many parts the tail is skipped and the summary says so.
+private const val SUMMARY_MAX_CHUNKS = 8
+private const val SUMMARY_LOG_TAG = "ReadSummary"
 private const val SUMMARY_GENERATION_TIMEOUT_MS = 240_000L
 private const val GEMMA_CLEANUP_TOP_K = 1
 private const val GEMMA_CLEANUP_TEMPERATURE = 0.0f
 private const val GEMMA_CLEANUP_RANDOM_SEED = 7
-private const val LITERT_GPU_ENABLED = false
+// GPU runs through WebGPU/Vulkan (Dawn) inside liblitertlm_jni.so, which
+// Pixels support. Auto tries GPU first and falls back to CPU if it fails.
+private const val LITERT_GPU_ENABLED = true
 private const val LITERT_NPU_ENABLED = false
 
 internal enum class CleanupBackendKind {
@@ -537,9 +549,14 @@ private class LiteRtLmRuntime(context: Context) {
                 extractLiteRtLmResponseText(response)
             } else {
                 var latestText = ""
+                val startMs = SystemClock.elapsedRealtime()
+                var firstTokenMs = -1L
                 try {
                     withTimeout(timeoutMillis ?: Long.MAX_VALUE) {
                         conversation.sendMessageAsync(prompt, emptyMap<String, Any>()).collect { message ->
+                            if (firstTokenMs < 0) {
+                                firstTokenMs = SystemClock.elapsedRealtime() - startMs
+                            }
                             val text = extractLiteRtLmResponseText(message)
                             val mergedText = mergeStreamingText(latestText, text)
                             if (mergedText.isNotBlank() && mergedText != latestText) {
@@ -554,6 +571,12 @@ private class LiteRtLmRuntime(context: Context) {
                     runCatching { conversation.cancelProcess() }
                     throw IllegalStateException("The local model took too long to summarize this document.", error)
                 }
+                Log.i(
+                    SUMMARY_LOG_TAG,
+                    "Generated on ${activeBackendLabel()}: input ${prompt.length} chars, " +
+                        "first token ${firstTokenMs}ms, total ${SystemClock.elapsedRealtime() - startMs}ms, " +
+                        "output ${latestText.length} chars"
+                )
                 latestText
             }
         }
@@ -660,12 +683,18 @@ private class LiteRtLmRuntime(context: Context) {
                         maxNumTokens = LITERTLM_CLEANUP_MAX_NUM_TOKENS,
                         cacheDir = cacheDir.absolutePath
                     )
+                    val initStartMs = SystemClock.elapsedRealtime()
                     val created = LiteRtEngine(config)
                     created.initialize()
+                    Log.i(
+                        SUMMARY_LOG_TAG,
+                        "Engine ready on ${candidate.label} in ${SystemClock.elapsedRealtime() - initStartMs}ms"
+                    )
                     engine = created
                     engineKey = key
                     return created
                 } catch (error: Throwable) {
+                    Log.w(SUMMARY_LOG_TAG, "Engine init failed on ${candidate.label}", error)
                     closeLiteRtResource(engine)
                     engine = null
                     engineKey = null
@@ -699,7 +728,10 @@ private class LiteRtLmRuntime(context: Context) {
     }
 
     private fun createLiteRtBackend(backendKey: String): LiteRtBackend {
-        return LiteRtCpuBackend()
+        return when (backendKey) {
+            ReaderCleanupAccelerationMode.Gpu.storageValue -> LiteRtGpuBackend()
+            else -> LiteRtCpuBackend()
+        }
     }
 
     private fun buildLiteRtBackendErrorMessage(
@@ -734,7 +766,8 @@ internal class ConfiguredCleanupModel(
 
     private fun cleanupAccelerationMode(): ReaderCleanupAccelerationMode = ReaderCleanupAccelerationMode.Cpu
 
-    private fun summaryAccelerationMode(): ReaderCleanupAccelerationMode = ReaderCleanupAccelerationMode.Cpu
+    // GPU first, CPU if the GPU backend cannot start on this device.
+    private fun summaryAccelerationMode(): ReaderCleanupAccelerationMode = ReaderCleanupAccelerationMode.Auto
 
     override suspend fun warmup() {
         warmupForSummary()
@@ -1157,15 +1190,54 @@ internal class ReaderDocumentSummaryPipeline(
         }
         model.warmupForSummary()
         onPrepared?.invoke(model.currentExecutionBackendLabel())
-        val response = model.generateText(
-            buildDocumentSummaryPrompt(
-                title = document.title,
-                kind = document.kind,
-                sourceText = summarySourceText
-            ),
-            timeoutMillis = SUMMARY_GENERATION_TIMEOUT_MS,
-            onPartialText = onPartialText
-        )
+        val chunks = splitSummarySourceIntoChunks(summarySourceText, SUMMARY_CHUNK_CHARS)
+        val response = if (chunks.size == 1) {
+            model.generateText(
+                buildDocumentSummaryPrompt(
+                    title = document.title,
+                    kind = document.kind,
+                    sourceText = summarySourceText
+                ),
+                timeoutMillis = SUMMARY_GENERATION_TIMEOUT_MS,
+                onPartialText = onPartialText
+            )
+        } else {
+            // Too long for one pass: take notes on each part, then summarise
+            // the notes. Previously the whole text went in at once and long
+            // articles failed outright.
+            val usedChunks = chunks.take(SUMMARY_MAX_CHUNKS)
+            val notes = usedChunks.mapIndexed { index, chunk ->
+                onPartialText?.invoke("Reading part ${index + 1} of ${usedChunks.size}…")
+                normalizeGeneratedSummary(
+                    model.generateText(
+                        buildSummaryChunkNotesPrompt(
+                            title = document.title,
+                            partNumber = index + 1,
+                            partCount = usedChunks.size,
+                            sourceText = chunk
+                        ),
+                        timeoutMillis = SUMMARY_GENERATION_TIMEOUT_MS
+                    )
+                )
+            }
+            val combinedNotes = notes.mapIndexed { index, note -> "[Part ${index + 1}]\n$note" }
+                .joinToString("\n\n")
+            val combined = model.generateText(
+                buildDocumentSummaryPrompt(
+                    title = document.title,
+                    kind = document.kind,
+                    sourceText = combinedNotes,
+                    fromPartNotes = true
+                ),
+                timeoutMillis = SUMMARY_GENERATION_TIMEOUT_MS,
+                onPartialText = onPartialText
+            )
+            if (chunks.size > usedChunks.size) {
+                combined.trimEnd() + "\n\n(Summary covers the first ${usedChunks.size} of ${chunks.size} parts.)"
+            } else {
+                combined
+            }
+        }
         val normalizedSummary = normalizeGeneratedSummary(response)
         if (normalizedSummary.isBlank()) {
             throw IllegalStateException("The local model did not return a usable summary.")
@@ -1995,13 +2067,64 @@ internal fun buildDocumentSummarySource(document: ReaderDocument): String {
     return sections.joinToString(separator = "\n").trim()
 }
 
-internal fun buildDocumentSummaryPrompt(
+// Splits on the section lines built by buildDocumentSummarySource, so a
+// paragraph is never cut in half (unless one paragraph alone exceeds a part).
+internal fun splitSummarySourceIntoChunks(sourceText: String, maxChars: Int): List<String> {
+    if (sourceText.length <= maxChars) {
+        return listOf(sourceText)
+    }
+    val chunks = mutableListOf<String>()
+    val current = StringBuilder()
+    sourceText.split('\n').forEach { line ->
+        if (current.isNotEmpty() && current.length + line.length + 1 > maxChars) {
+            chunks += current.toString()
+            current.clear()
+        }
+        if (line.length > maxChars) {
+            line.chunked(maxChars).forEach { piece -> chunks += piece }
+        } else {
+            if (current.isNotEmpty()) {
+                current.append('\n')
+            }
+            current.append(line)
+        }
+    }
+    if (current.isNotEmpty()) {
+        chunks += current.toString()
+    }
+    return chunks
+}
+
+internal fun buildSummaryChunkNotesPrompt(
     title: String,
-    kind: DocumentKind,
+    partNumber: Int,
+    partCount: Int,
     sourceText: String
 ): String {
     return """
+        This is part $partNumber of $partCount of a longer text titled "$title".
+        Write up to 4 short bullet points with the most important facts, claims or findings in this part.
+        Use only the supplied text. Keep names and numbers exact. Do not add an introduction.
+
+        Text:
+        $sourceText
+    """.trimIndent()
+}
+
+internal fun buildDocumentSummaryPrompt(
+    title: String,
+    kind: DocumentKind,
+    sourceText: String,
+    fromPartNotes: Boolean = false
+): String {
+    val sourceDescription = if (fromPartNotes) {
+        "The text below is notes taken from each part of the document, in order; summarize the whole document from them."
+    } else {
+        "Use only the supplied text."
+    }
+    return """
         Summarize this ${if (kind == DocumentKind.PDF) "document" else "article"} for later reading.
+        $sourceDescription
         Use only the supplied text.
         Do not invent facts, names, findings, or interpretations.
         Keep names and claims exact.
