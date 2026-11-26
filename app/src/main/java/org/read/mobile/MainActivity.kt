@@ -220,6 +220,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) ForegroundReaderTask.setTop(this, true)
+    }
+
+    @android.annotation.TargetApi(Build.VERSION_CODES.Q)
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        ForegroundReaderTask.setTop(this, isTopResumedActivity)
+    }
+
+    override fun onPause() {
+        ForegroundReaderTask.setTop(this, false)
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -541,7 +557,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             // Segment building is O(document); off the main thread so the reader's
             // first frame is not blocked. The store synchronizes its own state.
             withContext(Dispatchers.Default) {
-                ttsController.loadDocument(document.sourceLabel, document.title, document.displayBlocks)
+                ttsController.loadDocument(document)
             }
             // This effect also restarts on activity recreation; only steal the screen
             // when a different document was actually loaded.
@@ -587,7 +603,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
     val currentSpeechAbsoluteIndex = uiState.document
         ?.takeIf { visualPlaybackBlockIndex >= 0 }
-        ?.let { document -> documentListPrefixCount(document) + visualPlaybackBlockIndex }
+        ?.let { document -> documentListIndexForBlock(document, visualPlaybackBlockIndex) }
 
     LaunchedEffect(currentSpeechAbsoluteIndex) {
         activeReadingLineMetrics = null
@@ -642,8 +658,10 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         val pendingBookmark = uiState.pendingBookmark?.takeIf { it.sourceLabel == document.sourceLabel }
         val progress = viewModel.readingProgressFor(document.sourceLabel)
         val targetBlockIndex = pendingBookmark?.blockIndex ?: pendingDocumentJumpBlockIndex ?: progress?.blockIndex ?: 0
-        val targetIndex = documentListPrefixCount(document) + targetBlockIndex
-        val targetOffset = if (pendingBookmark != null || pendingDocumentJumpBlockIndex != null) 0 else (progress?.scrollOffset ?: 0)
+        val targetIndex = if (pendingBookmark == null && pendingDocumentJumpBlockIndex == null &&
+            (progress == null || (progress.blockIndex == 0 && progress.scrollOffset == 0))) 0
+            else documentListIndexForBlock(document, targetBlockIndex)
+        val targetOffset = if (targetIndex == 0 || pendingBookmark != null || pendingDocumentJumpBlockIndex != null) 0 else (progress?.scrollOffset ?: 0)
         listState.scrollToItem(targetIndex, targetOffset)
         if (pendingBookmark != null || pendingDocumentJumpBlockIndex != null) {
             // Clearing the jump re-runs this effect, which restores the saved
@@ -669,8 +687,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             .distinctUntilChanged()
             .debounce(160L)
             .collect { (absoluteIndex, scrollOffset) ->
-                val relativeIndex = (absoluteIndex - documentListPrefixCount(document)).coerceAtLeast(0)
-                viewModel.saveReadingProgress(document.sourceLabel, relativeIndex, scrollOffset)
+                val blockIndex = documentBlockForListIndex(document, absoluteIndex)
+                viewModel.saveReadingProgress(document.sourceLabel, blockIndex ?: 0, if (blockIndex == null) 0 else scrollOffset)
             }
     }
 
@@ -852,16 +870,12 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     }
     val scrollToDocumentFraction: (Float) -> Unit = { fraction ->
         uiState.document?.let { document ->
-            if (document.displayBlocks.isEmpty()) {
+            val body = document.bodyBlocks
+            if (body.isEmpty()) {
                 return@let
             }
             val clampedFraction = fraction.coerceIn(0f, 1f)
-            val targetBlockIndex = if (document.displayBlocks.size == 1) {
-                0
-            } else {
-                (clampedFraction * document.displayBlocks.lastIndex.toFloat()).roundToInt()
-                    .coerceIn(0, document.displayBlocks.lastIndex)
-            }
+            val targetBlockIndex = (clampedFraction * body.lastIndex.toFloat()).roundToInt()
             val absoluteIndex = documentListPrefixCount(document) + targetBlockIndex
             pendingScrubAbsoluteIndex = absoluteIndex
         }
@@ -1280,9 +1294,9 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                             modifier = Modifier.padding(bottom = 12.dp)
                         )
                         ReaderSelectableDocumentBody(
-                            title = document.title,
+                            title = document.opening.headline,
                             metadataBlocks = document.metadataBlocks,
-                            blocks = document.displayBlocks,
+                            blocks = document.bodyBlocks,
                             footnoteBlocks = document.footnoteBlocks,
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1507,36 +1521,21 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                     }
                 }
 
-                val documentCleanupStatus = documentCleanupStatusLabel(context, document)
-                val documentSummaryStatus = documentSummaryStatusLabel(
-                    context = context,
-                    document = document,
-                    activeModelStorageKey = uiState.summaryActiveModelStorageKey,
-                    activeConfiguredAccelerationMode = uiState.summaryConfiguredAccelerationMode,
-                    activeBackendLabel = uiState.summaryExecutionBackendLabel,
-                    preferActiveState = uiState.isGeneratingSummary
-                )
-
                 item {
-                    PaperDetailsCard(
-                        title = document.title,
-                        webLinkUrl = documentWebLinkUrl(document.sourceLabel),
-                        metadataBlocks = document.metadataBlocks,
-                        cleanupStatus = documentCleanupStatus,
-                        summaryModelInfo = documentSummaryStatus,
-                        summaryText = document.summary?.text,
-                        summaryDurationMs = document.summary?.generationDurationMs,
-                        summaryDraftText = uiState.summaryDraftText,
-                        isGeneratingSummary = uiState.isGeneratingSummary,
-                        summaryProgressLabel = uiState.summaryProgressLabel,
-                        summaryProgressPercent = uiState.summaryProgressPercent,
-                        summaryProgressEtaSeconds = uiState.summaryProgressEtaSeconds,
+                    ReaderSummaryPanel(
+                        document = document,
+                        uiState = uiState,
+                        installedModels = cleanupController.installedModelInfos,
+                        selectedModelId = cleanupController.selectedInstalledModelId,
                         expanded = paperDetailsExpanded,
                         onToggleExpanded = { paperDetailsExpanded = !paperDetailsExpanded },
-                        selectable = textSelectionMode,
                         saved = currentReadingListItem != null,
-                        onGenerateSummary = viewModel::generateSummaryForCurrentDocument,
-                        onRefreshSummary = { viewModel.generateSummaryForCurrentDocument(forceRegenerate = true) },
+                        onGenerate = viewModel::generateSummaryForCurrentDocument,
+                        onChooseModel = { currentScreen = "options" },
+                        diagnostics = {
+                            val status = remember(document, cleanupController.mode) { documentCleanupStatusLabel(context, document) }
+                            status?.let { CleanupStatusControl(info = it) }
+                        },
                         isSpeakingSummary = ttsController.isSpeakingSummary,
                         onToggleListenToSummary = {
                             document.summary?.text?.let(ttsController::toggleSummarySpeech)
@@ -1659,36 +1658,21 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                 val bookmarksByBlock = uiState.bookmarks
                     .filter { it.sourceLabel == document.sourceLabel }
                     .groupBy { it.blockIndex }
-                val documentCleanupStatus = documentCleanupStatusLabel(context, document)
-                val documentSummaryStatus = documentSummaryStatusLabel(
-                    context = context,
-                    document = document,
-                    activeModelStorageKey = uiState.summaryActiveModelStorageKey,
-                    activeConfiguredAccelerationMode = uiState.summaryConfiguredAccelerationMode,
-                    activeBackendLabel = uiState.summaryExecutionBackendLabel,
-                    preferActiveState = uiState.isGeneratingSummary
-                )
-
                 item {
-                    PaperDetailsCard(
-                        title = document.title,
-                        webLinkUrl = documentWebLinkUrl(document.sourceLabel),
-                        metadataBlocks = document.metadataBlocks,
-                        cleanupStatus = documentCleanupStatus,
-                        summaryModelInfo = documentSummaryStatus,
-                        summaryText = document.summary?.text,
-                        summaryDurationMs = document.summary?.generationDurationMs,
-                        summaryDraftText = uiState.summaryDraftText,
-                        isGeneratingSummary = uiState.isGeneratingSummary,
-                        summaryProgressLabel = uiState.summaryProgressLabel,
-                        summaryProgressPercent = uiState.summaryProgressPercent,
-                        summaryProgressEtaSeconds = uiState.summaryProgressEtaSeconds,
+                    ReaderSummaryPanel(
+                        document = document,
+                        uiState = uiState,
+                        installedModels = cleanupController.installedModelInfos,
+                        selectedModelId = cleanupController.selectedInstalledModelId,
                         expanded = paperDetailsExpanded,
                         onToggleExpanded = { paperDetailsExpanded = !paperDetailsExpanded },
-                        selectable = textSelectionMode,
                         saved = currentReadingListItem != null,
-                        onGenerateSummary = viewModel::generateSummaryForCurrentDocument,
-                        onRefreshSummary = { viewModel.generateSummaryForCurrentDocument(forceRegenerate = true) },
+                        onGenerate = viewModel::generateSummaryForCurrentDocument,
+                        onChooseModel = { currentScreen = "options" },
+                        diagnostics = {
+                            val status = remember(document, cleanupController.mode) { documentCleanupStatusLabel(context, document) }
+                            status?.let { CleanupStatusControl(info = it) }
+                        },
                         isSpeakingSummary = ttsController.isSpeakingSummary,
                         onToggleListenToSummary = {
                             document.summary?.text?.let(ttsController::toggleSummarySpeech)
@@ -1703,15 +1687,16 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                 if (textSelectionMode) {
                     item {
                         ReaderSelectableDocumentBody(
-                            blocks = document.displayBlocks
+                            blocks = document.bodyBlocks
                         )
                     }
                 } else {
                     itemsIndexed(
-                        items = document.displayBlocks,
-                        key = { index, block -> "${document.sourceLabel}:${block.type.name}:$index" },
+                        items = document.bodyBlocks,
+                        key = { index, block -> "${document.sourceLabel}:${block.type.name}:${document.opening.firstBodyIndex + index}" },
                         contentType = { _, block -> block.type }
-                    ) { index, block ->
+                    ) { bodyIndex, block ->
+                        val index = document.opening.firstBodyIndex + bodyIndex
                         if (block.text.isBlank()) {
                             return@itemsIndexed
                         }
@@ -1759,7 +1744,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 onActiveLineMetricsChanged = if (isCurrentSpeechBlock) {
                                     { lineIndex, lineTop, lineBottom ->
                                         activeReadingLineMetrics = ActiveReadingLineMetrics(
-                                            absoluteIndex = documentListPrefixCount(document) + index,
+                                            absoluteIndex = documentListIndexForBlock(document, index),
                                             lineIndex = lineIndex,
                                             lineTopPx = lineTop,
                                             lineBottomPx = lineBottom
@@ -1825,7 +1810,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 onActiveLineMetricsChanged = if (isCurrentSpeechBlock) {
                                     { lineIndex, lineTop, lineBottom ->
                                         activeReadingLineMetrics = ActiveReadingLineMetrics(
-                                            absoluteIndex = documentListPrefixCount(document) + index,
+                                            absoluteIndex = documentListIndexForBlock(document, index),
                                             lineIndex = lineIndex,
                                             lineTopPx = lineTop,
                                             lineBottomPx = lineBottom
@@ -1875,7 +1860,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
             if (showDocument) {
                 uiState.document
-                    ?.takeIf { !textSelectionMode && it.displayBlocks.isNotEmpty() }
+                    ?.takeIf { !textSelectionMode && it.bodyBlocks.isNotEmpty() }
                     ?.let { document ->
                     DocumentProgressRailHost(
                         listState = listState,
@@ -2683,481 +2668,6 @@ private fun CleanupReportMultilineValue(
     }
 }
 
-// Small text+icon action for the summary panel. Material buttons default to a
-// 40dp minimum height and labelLarge text, which looked oversized beside the
-// "Summary" heading; these stay 32dp tall with labelMedium text.
-@Composable
-private fun CompactSummaryAction(
-    icon: ImageVector,
-    label: String,
-    onClick: () -> Unit,
-    enabled: Boolean = true
-) {
-    TextButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.height(32.dp),
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
-    ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp))
-        Spacer(modifier = Modifier.width(4.dp))
-        Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1)
-    }
-}
-
-@Composable
-private fun PaperDetailsCard(
-    title: String,
-    webLinkUrl: String?,
-    metadataBlocks: List<ReaderBlock>,
-    cleanupStatus: CleanupStatusInfo?,
-    summaryModelInfo: String?,
-    summaryText: String?,
-    summaryDurationMs: Long?,
-    summaryDraftText: String?,
-    isGeneratingSummary: Boolean,
-    summaryProgressLabel: String?,
-    summaryProgressPercent: Int?,
-    summaryProgressEtaSeconds: Int?,
-    expanded: Boolean,
-    onToggleExpanded: () -> Unit,
-    selectable: Boolean,
-    saved: Boolean,
-    onGenerateSummary: (Boolean) -> Unit,
-    onRefreshSummary: () -> Unit,
-    onToggleSaved: () -> Unit,
-    isSpeakingSummary: Boolean = false,
-    onToggleListenToSummary: (() -> Unit)? = null
-) {
-    val context = LocalContext.current
-    var cleanupReportOpen by rememberSaveable(cleanupStatus?.summary, cleanupStatus?.report?.hashCode()) {
-        mutableStateOf(false)
-    }
-    val toReadButtonLabel = buildAnnotatedString {
-        append(
-            if (saved) {
-                stringResource(R.string.action_remove_from_prefix)
-            } else {
-                stringResource(R.string.action_save_to_prefix)
-            }
-        )
-        append(" ")
-        withStyle(
-            androidx.compose.ui.text.SpanStyle(
-                color = MaterialTheme.colorScheme.secondary,
-                fontWeight = FontWeight.SemiBold
-            )
-        ) {
-            append(stringResource(R.string.reading_list_title))
-        }
-    }
-    val collapsedMetadataSummary = remember(title, metadataBlocks) {
-        preferredMetadataSummaryLine(title, metadataBlocks)
-    }
-    val collapsedSummaryActionLabel = when {
-        isGeneratingSummary -> stringResource(R.string.label_summarizing)
-        summaryText.isNullOrBlank() -> stringResource(R.string.action_summarize)
-        else -> stringResource(R.string.label_summary_section)
-    }
-    val expandedSummaryActionLabel = if (summaryText.isNullOrBlank()) {
-        stringResource(R.string.action_summarize)
-    } else {
-        stringResource(R.string.action_refresh_summary_short)
-    }
-    val openOrGenerateSummary = {
-        if (!expanded) {
-            onToggleExpanded()
-        }
-        if (summaryText.isNullOrBlank() && !isGeneratingSummary) {
-            onGenerateSummary(false)
-        }
-    }
-    val displayedSummaryText = when {
-        isGeneratingSummary && !summaryDraftText.isNullOrBlank() -> summaryDraftText
-        !summaryText.isNullOrBlank() -> summaryText
-        else -> null
-    }
-    val summaryDurationLabel = summaryDurationMs?.let(::formatSummaryGenerationDuration)
-
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(
-                if (selectable) {
-                    Modifier
-                } else {
-                    Modifier.clickable(onClick = onToggleExpanded)
-                }
-            )
-    ) {
-        val compactDetailsLayout = maxWidth < 390.dp
-
-        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(
-                modifier = Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                if (compactDetailsLayout) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                title,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = if (expanded) 3 else 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!expanded && !collapsedMetadataSummary.isNullOrBlank()) {
-                                Text(
-                                    collapsedMetadataSummary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            cleanupStatus?.let { status ->
-                                CleanupStatusControl(info = status)
-                            }
-                            Text(
-                                if (expanded) {
-                                    stringResource(R.string.label_paper_details_expanded)
-                                } else {
-                                    stringResource(R.string.label_paper_details_collapsed)
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (!expanded) {
-                                TextButton(
-                                    onClick = openOrGenerateSummary,
-                                    enabled = !isGeneratingSummary,
-                                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        collapsedSummaryActionLabel,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                            }
-                            if (isGeneratingSummary && !expanded) {
-                                SummaryProgressIndicator(
-                                    label = summaryProgressLabel
-                                        ?: stringResource(R.string.label_summarizing),
-                                    progressPercent = summaryProgressPercent,
-                                    etaSeconds = summaryProgressEtaSeconds
-                                )
-                                summaryDraftText?.takeIf { it.isNotBlank() }?.let { draft ->
-                                    Text(
-                                        text = draft,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 4,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TextButton(
-                                onClick = onToggleSaved,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                            ) {
-                                Text(
-                                    text = toReadButtonLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(
-                                onClick = onToggleExpanded,
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = if (expanded) {
-                                        stringResource(R.string.content_desc_collapse_paper_details)
-                                    } else {
-                                        stringResource(R.string.content_desc_expand_paper_details)
-                                    },
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.Top
-                    ) {
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Text(
-                                title,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = if (expanded) 3 else 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!expanded && !collapsedMetadataSummary.isNullOrBlank()) {
-                                Text(
-                                    collapsedMetadataSummary,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            cleanupStatus?.let { status ->
-                                CleanupStatusControl(info = status)
-                            }
-                            Text(
-                                if (expanded) {
-                                    stringResource(R.string.label_paper_details_expanded)
-                                } else {
-                                    stringResource(R.string.label_paper_details_collapsed)
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (!expanded) {
-                                TextButton(
-                                    onClick = openOrGenerateSummary,
-                                    enabled = !isGeneratingSummary,
-                                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 0.dp)
-                                ) {
-                                    Text(
-                                        collapsedSummaryActionLabel,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
-                            }
-                            if (isGeneratingSummary && !expanded) {
-                                SummaryProgressIndicator(
-                                    label = summaryProgressLabel
-                                        ?: stringResource(R.string.label_summarizing),
-                                    progressPercent = summaryProgressPercent,
-                                    etaSeconds = summaryProgressEtaSeconds
-                                )
-                                summaryDraftText?.takeIf { it.isNotBlank() }?.let { draft ->
-                                    Text(
-                                        text = draft,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 4,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                            }
-                        }
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            TextButton(
-                                onClick = onToggleSaved,
-                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
-                            ) {
-                                Text(
-                                    text = toReadButtonLabel,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(
-                                onClick = onToggleExpanded,
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                    contentDescription = if (expanded) {
-                                        stringResource(R.string.content_desc_collapse_paper_details)
-                                    } else {
-                                        stringResource(R.string.content_desc_expand_paper_details)
-                                    },
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (expanded) {
-                    HorizontalDivider()
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.42f),
-                        tonalElevation = 1.dp
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    stringResource(R.string.label_summary_section),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer
-                                )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (onToggleListenToSummary != null && !summaryText.isNullOrBlank() && !isGeneratingSummary) {
-                                        CompactSummaryAction(
-                                            icon = if (isSpeakingSummary) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
-                                            label = stringResource(
-                                                if (isSpeakingSummary) R.string.action_stop_summary_speech
-                                                else R.string.action_listen_to_summary
-                                            ),
-                                            onClick = onToggleListenToSummary
-                                        )
-                                    }
-                                    CompactSummaryAction(
-                                        icon = if (summaryText.isNullOrBlank()) Icons.Rounded.AutoAwesome else Icons.Rounded.Refresh,
-                                        label = expandedSummaryActionLabel,
-                                        enabled = !isGeneratingSummary,
-                                        onClick = {
-                                            if (summaryText.isNullOrBlank()) {
-                                                onGenerateSummary(false)
-                                            } else {
-                                                onRefreshSummary()
-                                            }
-                                        }
-                                    )
-                                }
-                            }
-                            summaryModelInfo?.let { info ->
-                                Text(
-                                    text = info,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f)
-                                )
-                            }
-                            cleanupStatus?.report?.let { _ ->
-                                Row(
-                                    modifier = Modifier.offset(x = (-10).dp),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    CompactSummaryAction(
-                                        icon = Icons.Rounded.Description,
-                                        label = stringResource(R.string.action_view_report_short),
-                                        onClick = { cleanupReportOpen = true }
-                                    )
-                                    CompactSummaryAction(
-                                        icon = Icons.Rounded.Share,
-                                        label = stringResource(R.string.action_share_report_short),
-                                        onClick = { shareCleanupReport(context, cleanupStatus) }
-                                    )
-                                }
-                            }
-                            if (!isGeneratingSummary && !summaryDurationLabel.isNullOrBlank()) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.label_summary_generation_time,
-                                        summaryDurationLabel
-                                    ),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.82f)
-                                )
-                            }
-                            if (isGeneratingSummary) {
-                                SummaryProgressIndicator(
-                                    label = summaryProgressLabel
-                                        ?: stringResource(R.string.label_summarizing),
-                                    progressPercent = summaryProgressPercent,
-                                    etaSeconds = summaryProgressEtaSeconds
-                                )
-                            }
-                            when {
-                                !displayedSummaryText.isNullOrBlank() -> {
-                                    SummaryBodyText(
-                                        text = displayedSummaryText,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                }
-
-                                isGeneratingSummary -> {
-                                    Text(
-                                        stringResource(R.string.label_summary_waiting_for_output),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                }
-
-                                else -> {
-                                    Text(
-                                        stringResource(R.string.label_summary_empty_state),
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    webLinkUrl?.let { url ->
-                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.label_document_web_link_title),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = url,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    textDecoration = TextDecoration.Underline,
-                                    maxLines = 3,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.clickable { openDocumentWebLink(context, url) }
-                                )
-                            }
-                        }
-                    }
-
-                    metadataBlocks.forEach { block ->
-                        Text(
-                            block.text,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    if (cleanupReportOpen && cleanupStatus != null) {
-        CleanupStatusDetailsDialog(
-            info = cleanupStatus,
-            onDismiss = { cleanupReportOpen = false }
-        )
-    }
-}
 
 internal enum class SummaryDisplayLineKind {
     Heading,
@@ -3174,7 +2684,7 @@ internal data class SummaryDisplayLine(
 private val SUMMARY_BULLET_LINE_REGEX = Regex("""^\s*(?:[-*•]|\d+[.)])\s*(.+)$""")
 
 @Composable
-private fun SummaryBodyText(
+internal fun SummaryBodyText(
     text: String,
     color: Color,
     modifier: Modifier = Modifier
@@ -3234,7 +2744,7 @@ private fun SummaryBodyText(
 }
 
 @Composable
-private fun SummaryProgressIndicator(
+internal fun SummaryProgressIndicator(
     label: String,
     progressPercent: Int?,
     etaSeconds: Int?
@@ -3680,7 +3190,7 @@ private fun normalizeSummaryTextForDisplay(text: String): String {
     return normalized
 }
 
-private fun formatSummaryGenerationDuration(durationMs: Long): String {
+internal fun formatSummaryGenerationDuration(durationMs: Long): String {
     val totalSeconds = (durationMs / 1000L).coerceAtLeast(1L)
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L
@@ -3966,6 +3476,7 @@ private fun documentCleanupStatusLabel(
     context: android.content.Context,
     document: ReaderDocument
 ): CleanupStatusInfo? {
+    if (document.presentation == null && document.cleanupDiagnostics == null) return null
     val appContext = context.applicationContext
     val repository = LocalCleanupModelRepository(appContext)
     val cleanupReport = document.cleanupDiagnostics
@@ -3981,7 +3492,7 @@ private fun documentCleanupStatusLabel(
         val configuredAccelerationLabel = discoveredModel?.runtimeSpec?.backendKind
             ?.takeIf { it == CleanupBackendKind.LiteRtLm }
             ?.let { cleanupAccelerationModeLabel(context, ReaderCleanupAccelerationMode.Cpu) }
-        val actualAccelerationLabel = presentation.executionBackendLabel ?: document.summary?.executionBackendLabel
+        val actualAccelerationLabel = presentation.executionBackendLabel
         val accelerationLabel = actualAccelerationLabel ?: configuredAccelerationLabel
         val runtimeLabel = discoveredModel?.runtimeSpec?.backendKind?.let {
             when (it) {
@@ -4009,113 +3520,18 @@ private fun documentCleanupStatusLabel(
         )
     }
 
-    val settingsRepository = ReaderCleanupSettingsRepository(appContext)
-    if (settingsRepository.cleanupMode() == ReaderCleanupMode.Off) {
-        return null
-    }
-
-    val resolvedModel = resolveInstalledCleanupModel(
-        installedInfos = repository.listInstalledModelInfos(),
-        preferredModelId = settingsRepository.selectedModelId()
-    ) ?: return null
-    if (!supportsDocumentCleanupBackend(resolvedModel.runtimeSpec.backendKind)) {
-        return null
-    }
-    val selectedInfo = resolvedModel.info
-    val discoveredModel = resolvedModel.discoveredModel
-    val sizeLabel = Formatter.formatFileSize(context, selectedInfo.sizeBytes)
-    val accelerationLabel = discoveredModel.runtimeSpec.backendKind
-        .takeIf { it == CleanupBackendKind.LiteRtLm }
-        ?.let { cleanupAccelerationModeLabel(context, ReaderCleanupAccelerationMode.Cpu) }
-    val runtimeLabel = when (discoveredModel.runtimeSpec.backendKind) {
-        CleanupBackendKind.LiteRtLm -> context.getString(R.string.options_cleanup_model_runtime_litertlm)
-        CleanupBackendKind.MediaPipeTask -> context.getString(R.string.options_cleanup_model_runtime_task)
-    }
-    return CleanupStatusInfo(
-        title = context.getString(R.string.label_document_ai_cleanup_title),
-        summary = listOfNotNull(discoveredModel.displayName, sizeLabel, accelerationLabel).joinToString(separator = " - "),
-        detailLines = buildList {
-            add(context.getString(R.string.label_document_ai_cleanup_detail_status_ready))
-            add(context.getString(R.string.label_document_ai_cleanup_detail_model, discoveredModel.displayName))
-            add(context.getString(R.string.label_document_ai_cleanup_detail_size, sizeLabel))
-            add(context.getString(R.string.label_document_ai_cleanup_detail_backend, runtimeLabel))
-            accelerationLabel?.let {
-                add(context.getString(R.string.label_document_ai_cleanup_detail_acceleration, it))
-            }
-            add(context.getString(R.string.label_document_ai_cleanup_detail_file, selectedInfo.fileName))
-            if (cleanupReport != null) {
-                add(context.getString(R.string.cleanup_report_ready_detail))
-            }
-        },
-        report = cleanupReport,
-        diffEntries = cleanupDiffEntries
-    )
-}
-
-private fun documentSummaryStatusLabel(
-    context: android.content.Context,
-    document: ReaderDocument,
-    activeModelStorageKey: String? = null,
-    activeConfiguredAccelerationMode: ReaderCleanupAccelerationMode? = null,
-    activeBackendLabel: String? = null,
-    preferActiveState: Boolean = false
-): String? {
-    val appContext = context.applicationContext
-    val repository = LocalCleanupModelRepository(appContext)
-    val settingsRepository = ReaderCleanupSettingsRepository(appContext)
-    val summary = document.summary
-    val shouldPreferActiveModel = preferActiveState && !activeModelStorageKey.isNullOrBlank()
-    val installedInfos = repository.listInstalledModelInfos()
-
-    if (!shouldPreferActiveModel && summary != null && summary.modelId.isNotBlank()) {
-        val installedInfo = findInstalledCleanupModelInfo(
-            installedInfos = installedInfos,
-            modelId = summary.modelId
+    return cleanupReport?.let { report ->
+        val model = cleanupModelDisplayName(report.modelId.substringAfterLast('/'))
+        CleanupStatusInfo(
+            title = context.getString(R.string.cleanup_report_title),
+            summary = listOfNotNull(model, report.executionBackendLabel).joinToString(" - "),
+            detailLines = listOf(context.getString(R.string.cleanup_report_ready_detail)),
+            report = report,
+            diffEntries = cleanupDiffEntries
         )
-        val discoveredModel = installedInfo?.let(::discoverCleanupModel)
-        val fallbackFileName = summary.modelId.substringAfterLast('/').ifBlank { summary.modelId }
-        val modelLabel = discoveredModel?.displayName ?: cleanupModelDisplayName(fallbackFileName)
-        val sizeLabel = installedInfo?.let { Formatter.formatFileSize(context, it.sizeBytes) }
-        val backendLabel = summary.executionBackendLabel
-            ?: activeBackendLabel
-            ?: discoveredModel?.runtimeSpec?.backendKind
-                ?.takeIf { it == CleanupBackendKind.LiteRtLm }
-                ?.let {
-                    cleanupAccelerationModeLabel(
-                        context,
-                        activeConfiguredAccelerationMode ?: ReaderCleanupAccelerationMode.Cpu
-                    )
-                }
-        return listOfNotNull(modelLabel, sizeLabel, backendLabel)
-            .joinToString(separator = " - ")
-            .takeIf { it.isNotBlank() }
     }
-
-    val modelStorageKey = when {
-        shouldPreferActiveModel -> activeModelStorageKey
-        !activeModelStorageKey.isNullOrBlank() -> activeModelStorageKey
-        else -> settingsRepository.selectedModelId()
-    }
-    val resolvedModel = resolveInstalledCleanupModel(
-        installedInfos = installedInfos,
-        preferredModelId = modelStorageKey
-    ) ?: return null
-    val installedInfo = resolvedModel.info
-    val discoveredModel = resolvedModel.discoveredModel
-    val sizeLabel = Formatter.formatFileSize(context, installedInfo.sizeBytes)
-    val backendLabel = activeBackendLabel
-        ?: discoveredModel.runtimeSpec.backendKind
-            .takeIf { it == CleanupBackendKind.LiteRtLm }
-            ?.let {
-                cleanupAccelerationModeLabel(
-                    context,
-                    activeConfiguredAccelerationMode ?: ReaderCleanupAccelerationMode.Cpu
-                )
-            }
-    return listOfNotNull(discoveredModel.displayName, sizeLabel, backendLabel)
-        .joinToString(separator = " - ")
-        .takeIf { it.isNotBlank() }
 }
+
 
 private fun cleanupAccelerationModeLabel(
     context: android.content.Context,
@@ -4269,112 +3685,6 @@ private fun formatDiagnosticsTimestamp(epochMs: Long): String {
     ).format(java.util.Date(epochMs))
 }
 
-private fun preferredMetadataSummaryLine(
-    title: String,
-    metadataBlocks: List<ReaderBlock>
-): String? {
-    val normalizedTitle = normalizeMetadataSummaryLine(title)
-    val normalizedBlocks = metadataBlocks
-        .asSequence()
-        .map { it.text.replace(Regex("""\s+"""), " ").trim() }
-        .filter { it.isNotBlank() }
-        .filterNot { isTitleLikeMetadataLine(it, normalizedTitle) }
-        .toList()
-
-    normalizedBlocks.firstOrNull(::looksLikeMetadataAuthorSummaryLine)?.let { return it }
-
-    return normalizedBlocks.firstOrNull { line ->
-        val lower = line.lowercase()
-        !lower.startsWith("abstract") &&
-            !lower.startsWith("summary") &&
-            !lower.startsWith("keywords")
-    }
-}
-
-private fun normalizeMetadataSummaryLine(text: String): String {
-    return text
-        .lowercase()
-        .replace(Regex("""\s+"""), " ")
-        .replace(Regex("""[^\p{L}\p{N} ]+"""), " ")
-        .replace(Regex("""\s+"""), " ")
-        .trim()
-}
-
-private fun isTitleLikeMetadataLine(
-    line: String,
-    normalizedTitle: String
-): Boolean {
-    if (normalizedTitle.isBlank()) {
-        return false
-    }
-
-    val normalizedLine = normalizeMetadataSummaryLine(line)
-    if (normalizedLine.isBlank()) {
-        return false
-    }
-
-    if (normalizedLine == normalizedTitle) {
-        return true
-    }
-
-    return normalizedLine.length >= normalizedTitle.length &&
-        normalizedLine.contains(normalizedTitle)
-}
-
-private fun looksLikeMetadataAuthorSummaryLine(text: String): Boolean {
-    val clean = text.trim()
-    if (clean.isBlank()) {
-        return false
-    }
-
-    if (clean.startsWith("By ", ignoreCase = true)) {
-        return true
-    }
-
-    val lower = clean.lowercase()
-    if (
-        listOf(
-            "@",
-            "university",
-            "institute",
-            "department",
-            "school",
-            "college",
-            "center",
-            "centre",
-            "laboratory",
-            "abstract",
-            "introduction",
-            "keywords",
-            "arxiv",
-            "doi",
-            "copyright"
-        ).any(lower::contains)
-    ) {
-        return false
-    }
-
-    val segments = clean
-        .split(Regex("""\s*,\s*|\s+(?:and|&)\s+""", RegexOption.IGNORE_CASE))
-        .map { it.trim() }
-        .filter { it.isNotBlank() }
-    if (segments.isEmpty()) {
-        return false
-    }
-
-    return segments.all { segment ->
-        val words = segment.split(Regex("""\s+""")).filter { it.isNotBlank() }
-        words.size in 2..4 && words.all { word ->
-            val normalized = word.trim(',', ';', ':', '.', '(', ')')
-            val letters = normalized.filter(Char::isLetter)
-            letters.length in 2..20 &&
-                (
-                    letters == letters.uppercase() ||
-                        (letters.firstOrNull()?.isUpperCase() == true && letters.drop(1).all { it.isLowerCase() })
-                    )
-        }
-    }
-}
 
 @Composable
 private fun ReaderSelectableDocumentBody(
@@ -4826,7 +4136,7 @@ private fun calculateDocumentProgressMetrics(
     listState: LazyListState,
     document: ReaderDocument
 ): DocumentProgressMetrics {
-    val totalBlocks = document.displayBlocks.size
+    val totalBlocks = document.bodyBlocks.size
     if (totalBlocks <= 0) {
         return DocumentProgressMetrics(progressFraction = 0f)
     }
@@ -5320,8 +4630,9 @@ private fun buildSkimEntries(document: ReaderDocument): List<SkimEntry> {
         return emptyList()
     }
 
-    val headingIndices = blocks.indices.filter { blocks[it].type == ReaderBlockType.Heading }
-    val paragraphIndices = blocks.indices.filter { blocks[it].type == ReaderBlockType.Paragraph }
+    val bodyIndices = document.opening.firstBodyIndex until blocks.size
+    val headingIndices = bodyIndices.filter { blocks[it].type == ReaderBlockType.Heading }
+    val paragraphIndices = bodyIndices.filter { blocks[it].type == ReaderBlockType.Paragraph }
     val entries = mutableListOf<SkimEntry>()
     val seen = mutableSetOf<Int>()
 
@@ -5594,9 +4905,16 @@ internal fun documentListPrefixCount(document: ReaderDocument): Int {
     return 1
 }
 
-private fun documentFootnotesIndex(document: ReaderDocument): Int {
-    return documentListPrefixCount(document) + document.displayBlocks.size
-}
+internal fun documentListIndexForBlock(document: ReaderDocument, index: Int): Int =
+    if (index < document.opening.firstBodyIndex || document.bodyBlocks.isEmpty()) 0
+    else documentListPrefixCount(document) + index.coerceAtMost(document.displayBlocks.lastIndex) - document.opening.firstBodyIndex
+
+internal fun documentBlockForListIndex(document: ReaderDocument, listIndex: Int): Int? =
+    (listIndex - documentListPrefixCount(document)).takeIf { it in document.bodyBlocks.indices }
+        ?.let { document.opening.firstBodyIndex + it }
+
+private fun documentFootnotesIndex(document: ReaderDocument): Int =
+    documentListPrefixCount(document) + document.bodyBlocks.size
 
 private data class BookmarkTarget(
     val blockIndex: Int,
@@ -5642,10 +4960,7 @@ private fun buildBookmarkTarget(
         )
     }
 
-    val relativeIndex = fallbackVisibleAbsoluteIndex - documentListPrefixCount(document)
-    if (relativeIndex !in document.displayBlocks.indices) {
-        return null
-    }
+    val relativeIndex = documentBlockForListIndex(document, fallbackVisibleAbsoluteIndex) ?: return null
     val blockText = document.displayBlocks[relativeIndex].text
     return BookmarkTarget(
         blockIndex = relativeIndex,
@@ -7061,7 +6376,8 @@ private class PdfTtsController(context: android.content.Context) {
         refreshVoices()
     }
 
-    fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>) {
+    fun loadDocument(document: ReaderDocument) {
+        val documentId = document.sourceLabel
         if (currentDocumentId == documentId && playbackDocumentId == documentId && hasSegments) {
             return
         }
@@ -7074,14 +6390,14 @@ private class PdfTtsController(context: android.content.Context) {
         }
 
         currentDocumentId = documentId
-        ReaderPlaybackStore.loadDocument(documentId, title, blocks)
+        ReaderPlaybackStore.loadDocument(document)
         // Opening a document is the strongest signal that play is imminent: bind the
         // TTS engine now so the play tap does not pay the cold-start.
         ReaderPlaybackService.warmUp(appContext)
     }
 
     private fun ensureLoadedDocument(document: ReaderDocument) {
-        loadDocument(document.sourceLabel, document.title, document.displayBlocks)
+        loadDocument(document)
     }
 
     fun speak(document: ReaderDocument) {
@@ -7276,25 +6592,6 @@ private fun openAccessibilitySettings(context: android.content.Context) {
     runCatching {
         context.startActivity(
             Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        )
-    }
-}
-
-private fun documentWebLinkUrl(sourceLabel: String?): String? {
-    val parsed = sourceLabel
-        ?.takeIf { it.isNotBlank() }
-        ?.let(Uri::parse)
-        ?: return null
-    return parsed.toString().takeIf {
-        parsed.scheme.equals("http", ignoreCase = true) ||
-            parsed.scheme.equals("https", ignoreCase = true)
-    }
-}
-
-private fun openDocumentWebLink(context: android.content.Context, url: String) {
-    runCatching {
-        context.startActivity(
-            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
     }
 }

@@ -975,7 +975,7 @@ class ReaderPlaybackService : MediaSessionService() {
             Log.i(TAG, "Continuing with next To read item ${next.sourceLabel}")
             // Segment building is linear in the document; keep it off the main thread.
             withContext(Dispatchers.Default) {
-                ReaderPlaybackStore.loadDocument(next.sourceLabel, next.title, next.displayBlocks)
+                ReaderPlaybackStore.loadDocument(next)
             }
             if (player?.isPlaying != true) {
                 return@launch

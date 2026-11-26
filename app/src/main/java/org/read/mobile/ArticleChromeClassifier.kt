@@ -81,6 +81,33 @@ private val ARTICLE_CHROME_STANDALONE_CAPS_CREDIT_REGEX = Regex(
 private val ARTICLE_CHROME_MAILTO_REGEX =
     Regex("""\bmailto:[^\s]+""", RegexOption.IGNORE_CASE)
 
+// A rendered photo and the next paragraph may share one node. Require both
+// a photographer/agency credit at a sentence boundary and a new sentence.
+private val embeddedPhotoCredit = Regex(
+    """(?:^|(?<=[.!?]))\s*((?:[\p{Lu}][\p{L}'\u2019-]* ){1,3}[\p{Lu}][\p{L}'\u2019-]*)/(?i:REUTERS|AP|AFP|EPA|GETTY(?: IMAGES)?|BLOOMBERG(?: NEWS)?|ASSOCIATED PRESS|SHUTTERSTOCK|THE NEW YORK TIMES|THE WALL STREET JOURNAL|WSJ)\.?\s+(?=[\p{Lu}\d"\u201c\u2018])"""
+)
+private val nextSentenceBoundary = Regex("""[.!?]\s+(?=\p{Lu})""")
+private val visualCaptionStart = Regex(
+    """^(?:(?:a|an|the) (?:photo(?:graph)?|image|view|illustration) of\b|(?:photo|image|caption|photograph|illustration):|(?:author )?page for .{1,65}?\bupdated\b)""",
+    RegexOption.IGNORE_CASE
+)
+private val quotedOrAttributed = Regex("""["\u201c\u201d]|\b(?:said|says|reported|according to)\b""", RegexOption.IGNORE_CASE)
+
+internal fun stripEmbeddedPhotoCaption(text: String): String {
+    if ('/' !in text) return text
+    val credit = embeddedPhotoCredit.find(text) ?: return text
+    val before = text.substring(0, credit.range.first).trimEnd()
+    val after = text.substring(credit.range.last + 1)
+    // Inspect only the immediately preceding sentence, never the whole prefix.
+    val start = nextSentenceBoundary.findAll(before.dropLast(1)).lastOrNull()?.range?.last?.plus(1) ?: 0
+    val candidate = before.substring(start)
+    val glued = before.isNotEmpty() && credit.range.first == credit.groups[1]?.range?.first
+    val definiteCaption = candidate.length in 1..200 && !quotedOrAttributed.containsMatchIn(candidate) &&
+        (glued || visualCaptionStart.containsMatchIn(candidate))
+    val preserved = if (definiteCaption) before.substring(0, start).trimEnd() else before
+    return if (preserved.isEmpty()) after else "$preserved $after"
+}
+
 private val ARTICLE_CHROME_TOKEN_SPLIT_REGEX = Regex("""\s+""")
 
 // Inline widget fragments that WSJ pages splice into the middle of paragraph text.
@@ -92,8 +119,7 @@ private val WSJ_INLINE_FRAGMENT_PATTERNS = listOf(
     Regex("""\bQuick Summary\s+View more\b"""),
     Regex("""\bAdvertisement\s*[-–—]?\s*Scroll to Continue\b""", RegexOption.IGNORE_CASE),
     Regex("""\bThis summary was generated with AI and reviewed by an editor\.?""", RegexOption.IGNORE_CASE),
-    Regex("""\babout how we use artificial intelligence in our journalism\.?""", RegexOption.IGNORE_CASE),
-    Regex("""\bAuthor page for\s+[A-Z][\p{L}'\.-]+(?:\s+[A-Z][\p{L}'\.-]+){1,3}(?:\s+[A-Z][\p{L}'\.-]+(?:\s+[A-Z][\p{L}'\.-]+){1,3})?""")
+    Regex("""\babout how we use artificial intelligence in our journalism\.?""", RegexOption.IGNORE_CASE)
 )
 
 // Interface text NYT pages splice into or between paragraphs in the rendered
@@ -122,7 +148,18 @@ internal val ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS = setOf(
     "nyt-recirculation-tail"
 )
 
-private fun isWsjSourceLabel(sourceLabel: String?): Boolean {
+private const val SOCIAL_DESTINATION =
+    "(?:facebook|instagram|linkedin|twitter|x|threads|bluesky|mastodon|reddit|whatsapp|telegram|youtube|tiktok|social media|email)"
+private val PUBLICATION_ACTION_LABEL = Regex(
+    """(?:follow us|share this(?: (?:article|post|story|page|link))?)(?: (?:on|via) $SOCIAL_DESTINATION)?[.!:\u2026]*"""
+)
+
+internal fun isPublicationActionLabel(lower: String): Boolean = PUBLICATION_ACTION_LABEL.matches(lower)
+
+private val SINGLE_WORD_SENTENCE = Regex("""["'\u2018\u201C]?\p{L}[\p{L}\p{M}'\u2019-]*[.?!\u2026]["'\u2019\u201D]?""")
+internal fun isSingleWordArticleSentence(text: String): Boolean = SINGLE_WORD_SENTENCE.matches(text)
+
+internal fun isWsjSourceLabel(sourceLabel: String?): Boolean {
     val lower = sourceLabel?.lowercase(Locale.US) ?: return false
     return lower.contains("wsj.com") || lower.contains("dowjones.com")
 }
@@ -240,8 +277,11 @@ internal fun stripInlineArticleChromeFragments(
         return ""
     }
 
+    current = stripEmbeddedPhotoCaption(current)
     current = ARTICLE_CHROME_MAILTO_REGEX.replace(current, " ")
-    if (isWsjSourceLabel(sourceLabel)) {
+    val wsj = isWsjSourceLabel(sourceLabel)
+    current = stripAuthorProfileLabel(current, wsj)
+    if (wsj) {
         WSJ_INLINE_FRAGMENT_PATTERNS.forEach { pattern ->
             current = pattern.replace(current, " ")
         }
@@ -329,6 +369,7 @@ private fun articleChromeInlineSkipReason(
         "repost",
         "likes",
         "like",
+        "subscribe",
         "share",
         "save",
         "select discussion type",
@@ -340,6 +381,7 @@ private fun articleChromeInlineSkipReason(
         "email",
         "copy link",
         "utility bar",
+        "all rights reserved",
         "quick summary",
         "view more",
         "read more",
@@ -347,7 +389,7 @@ private fun articleChromeInlineSkipReason(
         "powered by celtra",
         "market data"
     )
-    if (lower in exactLabels) {
+    if (lower.trimEnd('.', '!', '?') in exactLabels || isPublicationActionLabel(lower)) {
         return "short-action-label"
     }
 
@@ -361,7 +403,6 @@ private fun articleChromeInlineSkipReason(
         "listen in the app",
         "read in the app",
         "listen ·",
-        "share this",
         "share article",
         "share on ",
         "share via ",
@@ -495,7 +536,7 @@ private fun articleChromeInlineSkipReason(
     }
 
     return if (blockType == ReaderBlockType.Heading && normalized.length <= 100) {
-        val headingInlineMarkers = listOf("newsletter", "subscribe", "follow us", "more to explore")
+        val headingInlineMarkers = listOf("newsletter", "subscribe", "more to explore")
         headingInlineMarkers.firstOrNull { lower == it || lower.startsWith("$it ") }?.let {
             "heading-inline-chrome"
         }
@@ -696,11 +737,10 @@ private fun looksLikeWsjUtilityChrome(text: String): Boolean {
         return false
     }
 
-    val tickerMatches = ARTICLE_CHROME_MARKET_TICKER_REGEX.findAll(normalized).count()
-    if (tickerMatches >= 2) {
-        return true
-    }
-    if (tickerMatches >= 1 && normalized.length <= 80) {
+    if (isMarketQuoteRibbon(normalized) ||
+        ((normalized.contains("author page for", ignoreCase = true) || normalized.contains("skip to...", ignoreCase = true)) &&
+            ARTICLE_CHROME_MARKET_TICKER_REGEX.containsMatchIn(normalized))
+    ) {
         return true
     }
 

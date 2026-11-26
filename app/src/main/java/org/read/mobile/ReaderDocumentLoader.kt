@@ -470,7 +470,14 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
     var startedContent = false
     var stoppedContent = false
 
-    for ((blockIndex, block) in blocks.withIndex()) {
+    val anchored = trimToCorroboratedHeading(blocks, { asReaderBlock(it).text }) {
+        val block = asReaderBlock(it)
+        block.type == ReaderBlockType.Heading && titleText.equals(block.text, ignoreCase = true)
+    }
+    val articleBlocks = trimPublicationOpening(anchored, { asReaderBlock(it).text }) { block, text ->
+        rebuild(block, asReaderBlock(block).type, text)
+    }
+    for ((blockIndex, block) in articleBlocks.withIndex()) {
         if (stoppedContent) {
             break
         }
@@ -517,7 +524,7 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
                 // instead of truncating the document (same rescue as the capture path).
                 if (
                     chromeDecision.reason in ARTICLE_CHROME_RESCUABLE_TERMINAL_REASONS &&
-                    hasSubstantialArticleBodyAhead(blocks, blockIndex + 1, asReaderBlock)
+                    hasSubstantialArticleBodyAhead(articleBlocks, blockIndex + 1, asReaderBlock)
                 ) {
                     continue
                 }
@@ -532,7 +539,7 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
         if (shouldStopWebFlowForHeuristics(normalizedText, normalizedType)) {
             // Same rescue as classifier terminals: if real prose follows, this
             // was a mid-article marker (or a subhead) — drop it, keep reading.
-            if (startedContent && !hasSubstantialArticleBodyAhead(blocks, blockIndex + 1, asReaderBlock)) {
+            if (startedContent && !hasSubstantialArticleBodyAhead(articleBlocks, blockIndex + 1, asReaderBlock)) {
                 stoppedContent = true
             }
             continue
@@ -1165,14 +1172,12 @@ private fun looksLikeWebBoilerplateTextForHeuristics(
 
     // Action phrases that do not begin prose; matched on a word boundary.
     val hardPrefixes = listOf(
-        "share this",
         "share article",
         "share on",
         "share via",
         "copy link",
         "cookie policy",
         "all rights reserved",
-        "follow us on",
         "follow on",
         "leave a comment",
         "site index",
@@ -1334,8 +1339,7 @@ private fun shouldStopWebFlowForHeuristics(
         "latest news",
         "site index",
         "site information",
-        "about this site",
-        "follow us"
+        "about this site"
     )
     if (navigationStopStarts.any { lower == it || lower.startsWith("$it ") || lower.startsWith("$it:") }) {
         return true
@@ -1410,7 +1414,7 @@ private fun looksLikeStandaloneMediaCaptionOrCredit(
         return false
     }
 
-    val normalized = normalizeWebBlockTextForHeuristics(text)
+    val normalized = stripEmbeddedPhotoCaption(normalizeWebBlockTextForHeuristics(text))
     val lower = normalized.lowercase(Locale.US)
     val shortEnough = normalized.length <= 260
     if (!shortEnough) {
@@ -1575,7 +1579,7 @@ private fun looksLikeWebSocialOrCommentJunkLine(text: String): Boolean {
         "likes", "like", "share", "save", "select discussion type", "open in app",
         "read in app", "open in the app", "jot something down", "discussion about this post"
     )
-    if (lower in exactLabels) {
+    if (lower in exactLabels || isPublicationActionLabel(lower)) {
         return true
     }
 
@@ -1590,7 +1594,6 @@ private fun looksLikeWebSocialOrCommentJunkLine(text: String): Boolean {
         "listen to this post",
         "listen in the app",
         "read in the app",
-        "share this",
         "share article",
         "copy link",
         "leave a comment",
@@ -2610,14 +2613,24 @@ class ReaderDocumentLoader(
         html: String
     ): WebExtractionDebugReport {
         val parsed = Jsoup.parse(html, sourceLabel)
+        removeAuthorProfileCards(parsed)
 
-        val titleText = parsed.selectFirst("meta[property=og:title]")?.attr("content")
+        val socialTitle = parsed.selectFirst("meta[property=og:title]")?.attr("content")
             ?.takeIf { it.isNotBlank() }
             ?: parsed.selectFirst("meta[name=twitter:title]")?.attr("content")?.takeIf { it.isNotBlank() }
-            ?: parsed.title().takeIf { it.isNotBlank() }
-            ?: title
+        val headings = parsed.select("article h1, main h1").filter { heading ->
+            heading.text().isNotBlank() && heading.parents().none { it.tagName() in setOf("aside", "nav", "footer") }
+        }
+        val titleHint = socialTitle ?: parsed.title()
+        val headline = headings.firstOrNull {
+            val text = it.text()
+            titleHint.equals(text, true) || titleHasPublisherSuffix(titleHint, text)
+        } ?: headings.singleOrNull()?.takeIf { socialTitle == null || it.closest("article") != null }
+        val titleText = headline?.text() ?: socialTitle ?: parsed.title().ifBlank { title }
+        // Keep the article header's headline and dek when removing site-wide headers.
+        headline?.parents()?.firstOrNull { it.tagName() == "header" }?.unwrap()
 
-        val metadataBlocks = extractWebMetadataBlocks(parsed, titleText)
+        val metadataBlocks = extractWebMetadataBlocks(parsed, titleText, headline?.closest("article") ?: parsed)
 
         val metadataTexts = metadataBlocks.map { it.text }
         val candidateSummaries = mutableListOf<WebExtractionDebugCandidateSummary>()
@@ -3203,7 +3216,6 @@ class ReaderDocumentLoader(
             "recommended reading",
             "read more",
             "more from",
-            "share this",
             "share article",
             "email alerts",
             "stay up-to-date",
@@ -3214,7 +3226,7 @@ class ReaderDocumentLoader(
             "author bio",
             "contact us"
         )
-        if (genericStopMarkers.any { normalized.startsWith(it) || normalized == it }) {
+        if (isPublicationActionLabel(normalized) || genericStopMarkers.any { normalized.startsWith(it) }) {
             return true
         }
 
@@ -3599,9 +3611,11 @@ class ReaderDocumentLoader(
 
     private fun extractWebMetadataBlocks(
         parsed: org.jsoup.nodes.Document,
-        titleText: String
+        titleText: String,
+        article: Element
     ): List<ReaderBlock> {
         val metadata = linkedSetOf<String>()
+        val wsj = isWsjSourceLabel(parsed.location())
 
         parsed.selectFirst("meta[name=author]")?.attr("content")
             ?.let(::normalizeWebBlockText)
@@ -3621,7 +3635,7 @@ class ReaderDocumentLoader(
             ?.takeIf { it.length in 40..220 && !it.equals(titleText, ignoreCase = true) }
             ?.let { metadata += it }
 
-        parsed.select(
+        article.select(
             """
             [rel=author], a[rel=author], [itemprop=author], [itemprop=datePublished], time,
             [class*=byline], [class*=author], [class*=dek], [class*=standfirst], [class*=subtitle],
@@ -3629,7 +3643,7 @@ class ReaderDocumentLoader(
             """.trimIndent().replace("\n", " ")
         ).forEach { element ->
             val text = normalizeWebBlockText(element.text())
-            if (isUsableWebMetadataText(text, titleText)) {
+            if (stripAuthorProfileLabel(text, wsj) == text && isUsableWebMetadataText(text, titleText)) {
                 metadata += text
             }
         }
@@ -3713,7 +3727,8 @@ class ReaderDocumentLoader(
         // Short sentences ("He was wrong.", "“Why?”") are prose; the length floor
         // only applies to unpunctuated label-like text. Junk that does end in
         // punctuation is still handled by the chrome classifier later.
-        if (text.length < 45 && wordCount < 8 && !(wordCount >= 2 && endsLikeWebSentence(text))) {
+        val singleWordSentence = wordCount == 1 && isSingleWordArticleSentence(text)
+        if (text.length < 45 && wordCount < 8 && !singleWordSentence && !(wordCount >= 2 && endsLikeWebSentence(text))) {
             return false
         }
 
@@ -3728,18 +3743,7 @@ class ReaderDocumentLoader(
             return false
         }
 
-        if (text.count { it.isLetterOrDigit() }.toDouble() / text.length.toDouble() < 0.55) {
-            return false
-        }
-
-        val lower = text.lowercase(Locale.US)
-        // Single-word chrome labels ("subscribe", "read more") are handled as
-        // standalone blocks by the cleanup pass; as prefixes they begin prose.
-        val noisyStarts = listOf(
-            "share this", "cookie policy", "all rights reserved", "follow us",
-            "related articles"
-        )
-        if (noisyStarts.any { lower.startsWith(it) }) {
+        if (!singleWordSentence && text.count { it.isLetterOrDigit() }.toDouble() / text.length.toDouble() < 0.55) {
             return false
         }
 

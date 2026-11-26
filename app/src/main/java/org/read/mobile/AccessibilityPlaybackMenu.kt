@@ -33,7 +33,7 @@ internal enum class CaptureMode {
 
 // While Read! is reading aloud, a tap on the system accessibility button
 // (outside Read!) opens this small menu: playback controls plus "Play now" /
-// "Play later" for the current page. Android only reports taps on that button,
+// "Play later" for the current page and a shortcut back to the app. Android only reports taps on that button,
 // never long presses, so the tap is the only hook available.
 private const val PLAYBACK_MENU_AUTO_DISMISS_MS = 8_000L
 private const val PLAYBACK_MENU_STATE_REFRESH_MS = 400L
@@ -43,14 +43,15 @@ internal class AccessibilityPlaybackMenu(
     private val context: Context,
     private val handler: Handler,
     private val onPlayNow: () -> Unit,
-    private val onPlayLater: () -> Unit
+    private val onPlayLater: () -> Unit,
+    private val onSwitchToApp: () -> Unit
 ) {
     private var rootView: View? = null
     private var playPauseButton: ImageButton? = null
     private val dismissRunnable = Runnable { dismiss() }
     private val refreshRunnable = Runnable { refreshPlayPauseIcon() }
 
-    private var lastDismissedAtMs: Long = 0L
+    private var outsideDismissedAtMs: Long? = null
 
     val isShowing: Boolean
         get() = rootView != null
@@ -58,8 +59,11 @@ internal class AccessibilityPlaybackMenu(
     // Tapping the accessibility button while the menu is open first delivers an
     // outside touch (which dismisses), then the button click; without this the
     // click would immediately reopen the menu.
-    fun wasJustDismissed(): Boolean =
-        SystemClock.elapsedRealtime() - lastDismissedAtMs < 600L
+    fun consumeRecentOutsideDismissal(): Boolean {
+        val dismissedAt = outsideDismissedAtMs ?: return false
+        outsideDismissedAtMs = null
+        return SystemClock.elapsedRealtime() - dismissedAt < 600L
+    }
 
     fun shouldOpen(): Boolean {
         val state = ReaderPlaybackStore.uiState.value
@@ -95,11 +99,9 @@ internal class AccessibilityPlaybackMenu(
                 label = R.string.accessibility_menu_play_now,
                 iconRes = R.drawable.ic_overlay_capture_play,
                 filled = true,
-                dp = ::dp
-            ) {
-                dismiss()
-                onPlayNow()
-            },
+                dp = ::dp,
+                onClick = onPlayNow
+            ),
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginEnd = dp(5)
             }
@@ -109,11 +111,9 @@ internal class AccessibilityPlaybackMenu(
                 label = R.string.accessibility_menu_play_later,
                 iconRes = R.drawable.ic_overlay_playlist_add,
                 filled = false,
-                dp = ::dp
-            ) {
-                dismiss()
-                onPlayLater()
-            },
+                dp = ::dp,
+                onClick = onPlayLater
+            ),
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 marginStart = dp(5)
             }
@@ -122,12 +122,24 @@ internal class AccessibilityPlaybackMenu(
             captureRow,
             LinearLayout.LayoutParams(dp(280), LinearLayout.LayoutParams.WRAP_CONTENT)
         )
+        panel.addView(
+            pillButton(
+                label = R.string.accessibility_menu_switch_to_app,
+                filled = false,
+                dp = ::dp,
+                onClick = onSwitchToApp
+            ),
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(8)
+            }
+        )
 
         // A tap anywhere outside the panel closes it (and still reaches the app
         // underneath, since the window is not modal).
         panel.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_OUTSIDE) {
                 dismiss()
+                outsideDismissedAtMs = SystemClock.elapsedRealtime()
                 true
             } else {
                 false
@@ -224,7 +236,7 @@ internal class AccessibilityPlaybackMenu(
 
     private fun pillButton(
         label: Int,
-        iconRes: Int,
+        iconRes: Int = 0,
         filled: Boolean,
         dp: (Int) -> Int,
         onClick: () -> Unit
@@ -237,6 +249,7 @@ internal class AccessibilityPlaybackMenu(
         typeface = Typeface.DEFAULT_BOLD
         gravity = Gravity.CENTER
         maxLines = 1
+        minimumHeight = dp(48)
         setCompoundDrawablesRelativeWithIntrinsicBounds(iconRes, 0, 0, 0)
         compoundDrawableTintList = ColorStateList.valueOf(foreground)
         compoundDrawablePadding = dp(6)
@@ -256,15 +269,18 @@ internal class AccessibilityPlaybackMenu(
         )
         isClickable = true
         isFocusable = true
-        setOnClickListener { onClick() }
+        setOnClickListener {
+            dismiss()
+            onClick()
+        }
     }
 
     fun dismiss() {
+        outsideDismissedAtMs = null
         handler.removeCallbacks(dismissRunnable)
         handler.removeCallbacks(refreshRunnable)
         rootView?.let { view ->
             runCatching { windowManager().removeView(view) }
-            lastDismissedAtMs = SystemClock.elapsedRealtime()
         }
         rootView = null
         playPauseButton = null

@@ -18,6 +18,61 @@ class ReaderLinkedContentRegressionTest {
     private val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
 
     @Test
+    fun ordinaryArticleKeepsShortAnswersAndProseAroundSocialControls() {
+        assertArticleKeepsShortAnswersAndProse("<article>", "</article>")
+    }
+
+    @Test
+    fun substackKeepsShortAnswersAndProseAroundSocialControls() {
+        assertArticleKeepsShortAnswersAndProse(
+            "<article data-testid='post-content'><div class='body markup'>", "</div></article>"
+        )
+    }
+
+    private fun assertArticleKeepsShortAnswersAndProse(open: String, close: String) {
+        val expected = listOf(
+            "The team collected measurements throughout the winter to see whether warmer evenings changed the count of birds on the lake.",
+            "Would the team find the same pattern after the lake froze over?",
+            "No.",
+            "Follow us through the measurements and the shift in the migration pattern becomes easier to explain.",
+            "Most birds moved into deeper water before the shoreline froze, which allowed the observers to count them without disturbing the flock.",
+            "At the end of the study the observers published their measurements and described the remaining uncertainty in a separate appendix."
+        )
+        val html = """
+            <html><head><title>A field study</title></head><body>$open<h1>A field study</h1>
+            <p>${expected[0]}</p><p>${expected[1]}</p><p><a href='/result'>${expected[2]}</a></p>
+            <p><a href='/social'>Follow us on Instagram.</a></p><p>${expected[3]}</p>
+            <p>Share this article.</p><p><a href='/share'>Share!</a></p>
+            <div role='navigation'><button>Share</button></div><p>${expected[4]}</p><p>${expected[5]}</p>
+            $close</body></html>
+        """.trimIndent()
+        val document = loader.loadFromHtml(html, "https://example.org/p/field-study")
+        assertEquals(expected, document.blocks.filter { it.type == ReaderBlockType.Paragraph }.map { it.text })
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun fishCaptureKeepsLinkedAnswerAndRejectsSocialControls() {
+        val expected = listOf(
+            "The observers spent the winter tracking the birds and comparing their notes to see whether the first snowfall changed where the flock rested.",
+            "Did the birds stay?",
+            "No.",
+            "Follow us on the return trip.",
+            "Share this map with another observer and the difference becomes obvious.",
+            "The two field teams published the independent counts along with their instrument readings so the observations could be checked in spring."
+        )
+        val root = accessibilityNode("")
+        val labels = expected.take(3) + listOf("Follow us on Instagram.", "Share this article.") + expected.drop(3)
+        labels.forEachIndexed { i, label ->
+            val child = accessibilityNode(label, clickable = i in 2..4)
+            child.setBoundsInScreen(Rect(20, 100 + i * 200, 950, 180 + i * 200))
+            shadowOf(root).addChild(child)
+        }
+        val captured = ReadAccessibilityService().extractCapturedBlocks(root, visibleOnly = false, preserveSourceOrder = true)
+        assertEquals(expected, trimBrowserFallbackBlocks(captured))
+    }
+
+    @Test
     fun inlineWordsAreNotClassifiedAsStandaloneControls() {
         for (container in listOf("class='story-body'", "data-testid='post-content'")) {
             val text = extract("""

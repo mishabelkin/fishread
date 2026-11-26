@@ -76,6 +76,16 @@ internal fun looksLikeBrowserPackage(packageName: String): Boolean {
     }
 }
 
+private val photoCaptionId = Regex("""(?:figcaption|(?:photo|image|figure)[_-]?caption)(?:[_-]\d+)?""", RegexOption.IGNORE_CASE)
+
+private fun isBrowserCaptionOrAuthorProfile(node: AccessibilityNodeInfo): Boolean {
+    val id = node.viewIdResourceName?.substringAfterLast('/')
+    val marked = (id != null && (photoCaptionId.matches(id) || marksAuthorProfile(id))) ||
+        node.className?.toString().equals("figcaption", true) ||
+        node.extras.getCharSequence("AccessibilityNodeInfo.roleDescription")?.toString().equals("figcaption", true)
+    return marked && looksLikeBrowserPackage(node.packageName?.toString().orEmpty())
+}
+
 private val BROWSER_PACKAGE_SEGMENTS = setOf(
     "chrome", "chromium", "firefox", "fenix", "brave", "opera", "duckduckgo",
     "emmx", "edge", "vivaldi", "kiwi", "sbrowser"
@@ -242,24 +252,24 @@ internal fun shouldReopenReaderForCurrentPdfUrl(
     return normalizePdfDocumentIdentity(currentDocumentId) == normalizePdfDocumentIdentity(currentPdfUrl)
 }
 
-internal fun shouldReopenReaderForCurrentUrl(
+internal fun shouldReusePlaybackForCapture(
+    mode: CaptureMode,
     state: PlaybackUiState,
-    currentUrl: String
+    currentUrl: String?
 ): Boolean {
-    if (!state.hasSegments) {
-        return false
-    }
-
     val currentDocumentId = state.currentDocumentId?.trim().orEmpty()
-    if (currentDocumentId.isBlank()) {
+    if (!state.hasSegments || currentDocumentId.isBlank()) {
         return false
     }
-
-    if (state.isSpeaking) {
-        return true
+    return when (mode) {
+        CaptureMode.PLAY_LATER -> false
+        // The explicit action targets the visible page. If identity is uncertain
+        // (including a different hash route), capture rather than resume.
+        CaptureMode.PLAY_NOW -> currentUrl?.trim() == currentDocumentId
+        CaptureMode.OPEN -> shouldResumeExistingReaderSession(state) ||
+            (!currentUrl.isNullOrBlank() &&
+                normalizeBrowserDocumentIdentity(currentDocumentId) == normalizeBrowserDocumentIdentity(currentUrl))
     }
-
-    return normalizeBrowserDocumentIdentity(currentDocumentId) == normalizeBrowserDocumentIdentity(currentUrl)
 }
 
 internal fun normalizeBrowserDocumentIdentity(documentId: String): String {
@@ -480,7 +490,8 @@ class ReadAccessibilityService : AccessibilityService() {
             context = this,
             handler = mainHandler,
             onPlayNow = { captureActiveWindowIntoRead(CaptureMode.PLAY_NOW) },
-            onPlayLater = { captureActiveWindowIntoRead(CaptureMode.PLAY_LATER) }
+            onPlayLater = { captureActiveWindowIntoRead(CaptureMode.PLAY_LATER) },
+            onSwitchToApp = ::bringReaderTaskToFront
         )
     }
     private var captureMode = CaptureMode.OPEN
@@ -522,15 +533,16 @@ class ReadAccessibilityService : AccessibilityService() {
         return super.onUnbind(intent)
     }
 
-    private fun captureActiveWindowIntoRead(mode: CaptureMode = CaptureMode.OPEN) {
+    private fun captureActiveWindowIntoRead(
+        mode: CaptureMode = CaptureMode.OPEN,
+        root: AccessibilityNodeInfo? = rootInActiveWindow
+    ) {
         if (activeCaptureSession != null) {
             showToast(getString(R.string.accessibility_capture_in_progress))
             return
         }
         captureMode = mode
-        val saveForLater = mode == CaptureMode.PLAY_LATER
 
-        val root = rootInActiveWindow
         if (root?.packageName?.toString() == packageName) {
             startActivity(ReaderAccessibilityIntents.createBackgroundReaderIntent(this))
             return
@@ -538,7 +550,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val playbackState = ReaderPlaybackStore.uiState.value
         if (root == null) {
-            if (!saveForLater && shouldResumeExistingReaderSession(playbackState)) {
+            if (shouldReusePlaybackForCapture(mode, playbackState, currentUrl = null)) {
                 deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
                 return
             }
@@ -558,7 +570,7 @@ class ReadAccessibilityService : AccessibilityService() {
             currentPageSignature = activePageSignature
         )
 
-        if (currentUrl != null && !saveForLater && shouldReopenReaderForCurrentUrl(playbackState, currentUrl)) {
+        if (shouldReusePlaybackForCapture(mode, playbackState, currentUrl)) {
             deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
             return
         }
@@ -637,11 +649,6 @@ class ReadAccessibilityService : AccessibilityService() {
             } else {
                 finishCapture(session)
             }
-            return
-        }
-
-        if (!saveForLater && shouldResumeExistingReaderSession(playbackState)) {
-            deliverCaptureResult(ReaderAccessibilityIntents.createOpenReaderIntent(this))
             return
         }
 
@@ -956,7 +963,7 @@ class ReadAccessibilityService : AccessibilityService() {
         session.scrollTargetNode?.recycle()
         session.scrollTargetNode = null
         val browserUrl = session.sourceLabel?.takeIf(::looksLikeBrowserOpenableUrl)
-        val openBlocks = if (browserUrl != null) {
+        val openBlocks = if (browserUrl != null || looksLikeBrowserPackage(session.packageName.orEmpty())) {
             trimBrowserFallbackBlocks(
                 session.blocks
                     .filter { it.isNotBlank() }
@@ -1274,7 +1281,7 @@ class ReadAccessibilityService : AccessibilityService() {
         ancestorsVisible: Boolean = true,
         coveredAncestorText: String? = null
     ) {
-        if (visibleOnly && !node.isVisibleToUser) {
+        if ((visibleOnly && !node.isVisibleToUser) || isBrowserCaptionOrAuthorProfile(node)) {
             return
         }
 
@@ -1346,7 +1353,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         val noisyPrefixLabels = listOf(
             "privacy", "terms", "cookie", "advertisement", "related", "recommended",
-            "comments", "reply", "follow", "notifications", "open in app", "view all",
+            "comments", "reply", "notifications", "open in app", "view all",
             "download app", "sign up for", "more from"
         )
         if (normalized.length <= 48 && noisyPrefixLabels.any { lower.startsWith(it) }) {
@@ -1383,7 +1390,7 @@ class ReadAccessibilityService : AccessibilityService() {
             }
         }
 
-        if (wordCount >= 8 || normalized.length >= 52) {
+        if (wordCount >= 8 || normalized.length >= 52 || (wordCount >= 6 && endsLikeWebSentence(normalized))) {
             return true
         }
 
@@ -1523,17 +1530,24 @@ class ReadAccessibilityService : AccessibilityService() {
     // controls plus "Play now" / "Play later" for the page). Otherwise the tap
     // captures the page straight away, as it always did. A second tap closes
     // the menu.
-    private fun onAccessibilityButtonTapped() {
+    internal fun onAccessibilityButtonTapped() {
+        if (playbackMenu.isShowing) {
+            playbackMenu.dismiss()
+            return
+        }
+        if (playbackMenu.consumeRecentOutsideDismissal()) return
+        // The shortcut can briefly leave accessibility focused on System UI.
+        // Return the actual foreground task without fetching or reopening a URL.
+        if (ForegroundReaderTask.moveToBack()) return
+        val root = rootInActiveWindow
+        val activePackage = root?.packageName?.toString()
         when {
-            playbackMenu.isShowing -> playbackMenu.dismiss()
-            playbackMenu.wasJustDismissed() -> Unit
-            // Inside Read! itself the in-app player already has these controls.
-            rootInActiveWindow?.packageName?.toString() == packageName -> captureActiveWindowIntoRead()
+            activePackage == packageName -> startActivity(ReaderAccessibilityIntents.createBackgroundReaderIntent(this))
             // On the home screen there is no page to capture: just open Read!.
-            isHomeScreen(rootInActiveWindow?.packageName?.toString()) -> openReadApp()
+            isHomeScreen(activePackage) -> openReadApp()
             activeCaptureSession != null -> showToast(getString(R.string.accessibility_capture_in_progress))
             playbackMenu.shouldOpen() -> playbackMenu.show()
-            else -> captureActiveWindowIntoRead()
+            else -> captureActiveWindowIntoRead(root = root)
         }
     }
 
@@ -1548,6 +1562,11 @@ class ReadAccessibilityService : AccessibilityService() {
             )?.activityInfo?.packageName
         }.getOrNull()
         return activePackage == homePackage
+    }
+
+    private fun bringReaderTaskToFront() {
+        // This is a task switch, not a launcher tap or a document-open request.
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
     }
 
     // Brings Read! to the front as the user left it (like tapping its icon).
@@ -1579,8 +1598,11 @@ internal fun trimBrowserFallbackBlocks(
         return emptyList()
     }
 
-    val startIndex = findBrowserFallbackStartIndex(blocks)
-    val afterStart = blocks.drop(startIndex)
+    val withoutTicker = trimPublicationOpening(trimToRepeatedPublicationHeadline(blocks), { it }, { _, text -> text })
+    val opening = trimTopicRailBeforeUrlHeadline(withoutTicker, sourceLabel)
+    if (opening.isEmpty()) return emptyList()
+    val startIndex = findBrowserFallbackStartIndex(opening)
+    val afterStart = opening.drop(startIndex)
     val trimmed = mutableListOf<String>()
     val trimmedKeys = mutableListOf<String>()
     val seenBlockKeys = mutableSetOf<String>()
@@ -1994,18 +2016,16 @@ private fun looksLikeBrowserFallbackTerminalBoundaryBlock(text: String): Boolean
 
 private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
     val normalized = text.replace(Regex("\\s+"), " ").trim()
-    if (normalized.length !in 3..72) {
-        return false
-    }
-
+    if (normalized.length !in 2..72) return false
     val lower = normalized.lowercase(Locale.US)
     val blockedLabels = setOf(
         "back", "share", "reply", "comment", "comments", "menu", "search", "home", "next",
         "previous", "open", "close", "save", "follow", "subscribe", "like", "repost"
     )
-    if (lower in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
+    if (lower.trimEnd('.', '!', '?') in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
+    if (isSingleWordArticleSentence(normalized)) return true
 
     val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
     if (wordCount !in 1..6) {
@@ -2026,19 +2046,17 @@ private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
 
 private fun looksLikeInlineArticleAccessibilityText(text: String): Boolean {
     val normalized = text.replace(Regex("\\s+"), " ").trim()
-    if (normalized.length !in 4..72) {
-        return false
-    }
-
+    if (normalized.length !in 2..72) return false
     val lower = normalized.lowercase(Locale.US)
     val blockedLabels = setOf(
         "back", "share", "reply", "comment", "comments", "menu", "search", "home", "next",
         "previous", "open", "close", "save", "follow", "subscribe", "like", "repost",
         "related", "recommended", "more", "view all"
     )
-    if (lower in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
+    if (lower.trimEnd('.', '!', '?') in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
+    if (isSingleWordArticleSentence(normalized)) return true
 
     val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
     if (wordCount !in 1..6) {
@@ -2185,7 +2203,10 @@ internal fun mergeAccessibilityBlocks(
     // Re-sorting by geometry tears inline links (inflated touch bounds) out of
     // their sentences and clusters them into junk blocks on link-dense pages.
     // The geometric sort remains for non-browser apps with arbitrary layouts.
-    val readable = blocks.filterNot(::looksLikeNoisyAccessibilityBlock)
+    val opening = if (preserveSourceOrder) {
+        trimToCorroboratedHeading(blocks, { it.text }, { it.isHeading })
+    } else blocks
+    val readable = opening.filterNot(::looksLikeNoisyAccessibilityBlock)
     val deduplicated = if (preserveSourceOrder) {
         // Repeated words/names at different positions belong to different
         // sentences. Deduplicate only the same text at the same location.
@@ -2459,7 +2480,7 @@ internal fun looksLikeNoisyAccessibilityBlock(block: AccessibilityTextBlock): Bo
     val badPatterns = listOf(
         "sign in", "log in", "sign up", "privacy policy", "cookie policy", "terms of service",
         "skip to content", "open menu", "close menu", "table of contents", "see all comments",
-        "show more replies", "share this", "follow us",
+        "show more replies",
         "open in app", "download app", "view all", "copy link"
     )
     if (badPatterns.any { lower == it || (text.length <= 64 && lower.startsWith("$it ")) }) {
@@ -2596,6 +2617,7 @@ private fun shouldKeepAccessibilityBlock(
     // A kicker between a headline and a paragraph never sees a lowercase
     // continuation, and label rows follow sentence-final punctuation.
     if (current.isClickable && looksLikeInlineLinkedAccessibilityText(normalized)) {
+        if (isSingleWordArticleSentence(normalized) && previous != null && next != null) return true
         val nextText = next?.text?.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")?.trim()
         if (nextText?.firstOrNull()?.isLowerCase() == true) {
             return true
@@ -2686,7 +2708,7 @@ private fun looksLikeSeparateUiBlock(text: String): Boolean {
 }
 
 private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
-    val normalized = text.replace(Regex("\\s+"), " ").trim()
+    val normalized = stripEmbeddedPhotoCaption(text.replace(Regex("\\s+"), " ").trim())
     if (normalized.isBlank() || normalized.length > 180) {
         return false
     }
@@ -2698,7 +2720,7 @@ private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
         "jot something down", "discussion about this post", "read in app", "open in the app",
         "media", "credit", "credit...", "site index", "site map", "give the times", "skip advertisement"
     )
-    if (lower in exactLabels) {
+    if (lower.trimEnd('.', '!', '?') in exactLabels || isPublicationActionLabel(lower)) {
         return true
     }
 
@@ -2714,7 +2736,6 @@ private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
         "listen in the app",
         "read in the app",
         "listen ·",
-        "share this",
         "share article",
         "social media share buttons",
         "copy link",

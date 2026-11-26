@@ -320,6 +320,8 @@ private fun isLiteRtNpuBlockedForFileName(fileName: String?): Boolean {
     return normalized.contains("gemma-3n")
 }
 
+internal val SUMMARY_ACCELERATION_MODE = ReaderCleanupAccelerationMode.Auto
+
 internal fun liteRtBackendKeysForMode(
     mode: ReaderCleanupAccelerationMode,
     fileName: String? = null
@@ -766,9 +768,6 @@ internal class ConfiguredCleanupModel(
 
     private fun cleanupAccelerationMode(): ReaderCleanupAccelerationMode = ReaderCleanupAccelerationMode.Cpu
 
-    // GPU first, CPU if the GPU backend cannot start on this device.
-    private fun summaryAccelerationMode(): ReaderCleanupAccelerationMode = ReaderCleanupAccelerationMode.Auto
-
     override suspend fun warmup() {
         warmupForSummary()
     }
@@ -778,7 +777,7 @@ internal class ConfiguredCleanupModel(
     }
 
     suspend fun warmupForSummary() {
-        warmupInternal(summaryAccelerationMode())
+        warmupInternal(SUMMARY_ACCELERATION_MODE)
     }
 
     private suspend fun warmupInternal(accelerationMode: ReaderCleanupAccelerationMode) {
@@ -851,7 +850,7 @@ internal class ConfiguredCleanupModel(
         val resolved = resolveInstalledModel()
             ?: throw IllegalStateException("No local cleanup model is installed.")
         val modelPath = repository.ensureExecutionFile(resolved.info).absolutePath
-        val accelerationMode = summaryAccelerationMode()
+        val accelerationMode = SUMMARY_ACCELERATION_MODE
         when (resolved.runtimeSpec.backendKind) {
             CleanupBackendKind.MediaPipeTask ->
                 mediaPipeRuntime.generateText(
@@ -2048,7 +2047,7 @@ internal fun buildDocumentSummarySource(document: ReaderDocument): String {
     val sections = mutableListOf<String>()
     var pendingHeading: String? = null
 
-    document.displayBlocks.forEach { block ->
+    document.bodyBlocks.forEach { block ->
         val clean = block.text.replace(Regex("""\s+"""), " ").trim()
         if (clean.isBlank()) {
             return@forEach

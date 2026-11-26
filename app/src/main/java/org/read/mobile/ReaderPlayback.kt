@@ -79,13 +79,20 @@ object ReaderPlaybackStore {
         }
     }
 
-    fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>) {
+    fun loadDocument(document: ReaderDocument) {
+        // A headline-only capture still has something to read: the panel title.
+        val first = document.opening.firstBodyIndex.coerceAtMost(document.displayBlocks.lastIndex.coerceAtLeast(0))
+        loadDocument(document.sourceLabel, document.opening.headline ?: document.title,
+            document.displayBlocks.subList(first, document.displayBlocks.size), first)
+    }
+
+    fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>, firstBlockIndex: Int = 0) {
         synchronized(lock) {
             if (_uiState.value.currentDocumentId == documentId && segments.isNotEmpty()) {
                 return
             }
 
-            segments = buildSpeechSegments(blocks)
+            segments = buildSpeechSegments(blocks, firstBlockIndex)
             rebuildSegmentCaches()
             setUiStateLocked {
                 it.copy(
@@ -480,10 +487,11 @@ object ReaderPlaybackStore {
     }
 }
 
-fun buildSpeechSegments(blocks: List<ReaderBlock>): List<SpeechSegment> {
+fun buildSpeechSegments(blocks: List<ReaderBlock>, firstBlockIndex: Int = 0): List<SpeechSegment> {
     var skipBackMatter = false
     return buildList {
-        blocks.forEachIndexed { index, block ->
+        blocks.forEachIndexed { relativeIndex, block ->
+            val index = firstBlockIndex + relativeIndex
             when (block.type) {
                 ReaderBlockType.Heading -> {
                     val heading = block.text.trim()

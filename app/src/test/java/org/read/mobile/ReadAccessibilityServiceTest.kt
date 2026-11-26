@@ -8,6 +8,20 @@ import org.junit.Test
 class ReadAccessibilityServiceTest {
 
     @Test
+    fun playNowRequiresTheVisiblePageEvenWhenAnotherArticleIsSpeaking() {
+        val state = PlaybackUiState(
+            currentDocumentId = "https://example.org/article-a", isSpeaking = true, hasSegments = true
+        )
+        for (url in listOf("https://example.org/article-b", null, "", "https://example.org/article-a#/story-b")) {
+            assertFalse(shouldReusePlaybackForCapture(CaptureMode.PLAY_NOW, state, url))
+            assertTrue(shouldReusePlaybackForCapture(CaptureMode.OPEN, state, url))
+        }
+        assertTrue(shouldReusePlaybackForCapture(CaptureMode.PLAY_NOW, state, state.currentDocumentId))
+        assertFalse(shouldReusePlaybackForCapture(CaptureMode.PLAY_LATER, state, state.currentDocumentId))
+        assertFalse(shouldReusePlaybackForCapture(CaptureMode.PLAY_NOW, state.copy(hasSegments = false), state.currentDocumentId))
+    }
+
+    @Test
     fun shouldResumeExistingReaderSession_resumesSpeakingLoadedDocument() {
         assertTrue(
             shouldResumeExistingReaderSession(
@@ -420,7 +434,8 @@ class ReadAccessibilityServiceTest {
     @Test
     fun shouldReopenReaderForCurrentUrl_reopensSamePausedWebDocument() {
         assertTrue(
-            shouldReopenReaderForCurrentUrl(
+            shouldReusePlaybackForCapture(
+                mode = CaptureMode.OPEN,
                 state = PlaybackUiState(
                     currentDocumentId = "https://example.com/news/story",
                     isSpeaking = false,
@@ -434,7 +449,8 @@ class ReadAccessibilityServiceTest {
     @Test
     fun shouldReopenReaderForCurrentUrl_doesNotReopenDifferentPausedWebDocument() {
         assertFalse(
-            shouldReopenReaderForCurrentUrl(
+            shouldReusePlaybackForCapture(
+                mode = CaptureMode.OPEN,
                 state = PlaybackUiState(
                     currentDocumentId = "https://example.com/news/story",
                     isSpeaking = false,

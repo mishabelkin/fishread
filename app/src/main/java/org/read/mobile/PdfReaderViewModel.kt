@@ -440,7 +440,6 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                     isGeneratingSummary = true,
                     summaryDraftText = null,
                     summaryActiveModelStorageKey = resolvedSummaryModelId,
-                    summaryConfiguredAccelerationMode = ReaderCleanupAccelerationMode.Cpu,
                     summaryExecutionBackendLabel = null,
                     summaryProgressLabel = app.getString(R.string.label_preparing_summary_model),
                     summaryProgressPercent = 5,
@@ -513,7 +512,6 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                         isGeneratingSummary = false,
                         summaryDraftText = null,
                         summaryActiveModelStorageKey = null,
-                        summaryConfiguredAccelerationMode = null,
                         summaryExecutionBackendLabel = null,
                         summaryProgressLabel = null,
                         summaryProgressPercent = null,
@@ -533,7 +531,6 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
                     it.copy(
                         isGeneratingSummary = false,
                         summaryActiveModelStorageKey = null,
-                        summaryConfiguredAccelerationMode = null,
                         summaryExecutionBackendLabel = null,
                         summaryProgressLabel = null,
                         summaryProgressPercent = null,

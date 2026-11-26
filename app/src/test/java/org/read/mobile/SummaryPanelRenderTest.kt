@@ -1,0 +1,68 @@
+package org.read.mobile
+
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.os.Looper
+import android.view.View.MeasureSpec
+import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.read.mobile.ui.theme.LocalPdfReaderTheme
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import java.io.File
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "w360dp-h800dp-mdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+class SummaryPanelRenderTest {
+    private data class Preview(val name: String, val expanded: Boolean = false, val fontScale: Float = 1f, val dark: Boolean = false)
+
+    @Test fun renderPhoneWidthCollapsedAndExpanded() {
+        val model = InstalledCleanupModelInfo("gemma-3n-E2B-it-int4.litertlm", "gemma-3n-E2B-it-int4.litertlm",
+            "content://models/gemma", sizeBytes = 1024, lastModified = 1)
+        val title = "Why the next generation of chips is being built closer to home"
+        val base = ReaderDocument("Captured text", "https://www.example.org/technology/chips?share=1",
+            DocumentKind.WEB, 1, 0, 1, emptyList(), emptyList(), listOf(ReaderBlock(ReaderBlockType.Heading, title)))
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            for ((name, expanded, fontScale, dark) in listOf(Preview("collapsed"), Preview("expanded", expanded = true),
+                Preview("large-text", fontScale = 1.7f), Preview("dark", dark = true))) {
+                val doc = if (expanded) base.copy(summary = ReaderSummary(model.modelId, 1, "CPU", 12400, "source",
+                    "Key points\n- Chip makers are moving closer to their customers.\n- Shorter routes reduce delays.")) else base
+                val view = ComposeView(controller.get())
+                controller.get().setContentView(view)
+                view.setContent {
+                    CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
+                        LocalPdfReaderTheme(darkTheme = dark) {
+                            ReaderSummaryPanel(doc, PdfReaderUiState(), listOf(model), model.modelId, expanded,
+                                {}, false, {}, {}, {}, false, {}, {})
+                        }
+                    }
+                }
+                shadowOf(Looper.getMainLooper()).idleFor(100, TimeUnit.MILLISECONDS)
+                view.measure(MeasureSpec.makeMeasureSpec(336, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(800, MeasureSpec.AT_MOST))
+                view.layout(0, 0, 336, view.measuredHeight)
+                assertTrue("Unexpected panel height: " + view.height,
+                    view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else 180))
+                val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+                view.draw(Canvas(bitmap))
+                val file = File("build/reports/summary-panel", "$name.png")
+                file.parentFile?.mkdirs()
+                file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            }
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+}

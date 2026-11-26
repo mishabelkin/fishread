@@ -6,7 +6,6 @@ data class PdfReaderUiState(
     val isGeneratingSummary: Boolean = false,
     val summaryDraftText: String? = null,
     val summaryActiveModelStorageKey: String? = null,
-    val summaryConfiguredAccelerationMode: ReaderCleanupAccelerationMode? = null,
     val summaryExecutionBackendLabel: String? = null,
     val summaryProgressLabel: String? = null,
     val summaryProgressPercent: Int? = null,
@@ -40,7 +39,10 @@ data class ReaderDocument(
     val presentation: ReaderPresentation? = null,
     val cleanupDiagnostics: CleanupRunDiagnostics? = null,
     val summary: ReaderSummary? = null
-)
+) {
+    internal val opening by lazy { resolveReaderOpening(title, displayBlocks, kind, sourceLabel) }
+    internal val bodyBlocks get() = displayBlocks.subList(opening.firstBodyIndex, displayBlocks.size)
+}
 
 data class ReaderPresentation(
     val modelId: String,
