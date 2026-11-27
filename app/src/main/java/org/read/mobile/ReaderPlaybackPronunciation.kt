@@ -61,18 +61,26 @@ internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciati
     fun overlaps(start: Int, end: Int): Boolean =
         hints.any { start < it.end && end > it.start }
 
-    COMMON_ABBREVIATION_PRONUNCIATIONS.forEach { rule ->
-        rule.regex.findAll(text).forEach { match ->
-            val start = match.range.first
-            val end = match.range.last + 1
-            if (!overlaps(start, end)) {
-                hints += SpeechPronunciationHint(
-                    start = start,
-                    end = end,
-                    spokenText = rule.spokenText,
-                    kind = SpeechPronunciationHintKind.SubstituteText
-                )
+    forEachAbbreviation(text) { match, rule ->
+        val start = match.range.first
+        val end = match.range.last + 1
+        if (!overlaps(start, end)) {
+            val suffix = when {
+                rule.canEndSentence && endsSentence(text, end) -> "."
+                text.getOrNull(end)?.isDigit() == true -> " "
+                else -> ""
             }
+            hints += SpeechPronunciationHint(start, end, rule.spokenText + suffix, SpeechPronunciationHintKind.SubstituteText)
+        }
+    }
+
+    personalNames(text).forEach { name ->
+        val initials = name.groups[2]!!
+        INITIAL.findAll(initials.value).forEach { initial ->
+            val start = initials.range.first + initial.range.first
+            if (!overlaps(start, start + 2)) hints += SpeechPronunciationHint(start, start + 2,
+                if (initial.value.first() == 'v') "versus" else LETTER_NAMES[initial.value.first() - 'A'],
+                SpeechPronunciationHintKind.SubstituteText)
         }
     }
 
@@ -97,8 +105,12 @@ internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciati
     return hints.sortedBy { it.start }
 }
 
-internal fun buildSpeechPlaybackPlan(text: String): SpeechPlaybackPlan {
-    val hints = pronunciationHintsForPlayback(text)
+internal fun buildSpeechPlaybackPlan(segmentText: String, startOffset: Int = 0): SpeechPlaybackPlan {
+    val start = startOffset.coerceIn(0, segmentText.length)
+    val text = segmentText.substring(start)
+    val allHints = pronunciationHintsForPlayback(segmentText)
+    val hints = if (start == 0) allHints else allHints.filter { it.start >= start }
+        .map { it.copy(start = it.start - start, end = it.end - start) }
     if (hints.isEmpty()) {
         return SpeechPlaybackPlan(
             spokenText = text,
@@ -157,95 +169,89 @@ internal fun buildSpeechPlaybackPlan(text: String): SpeechPlaybackPlan {
     )
 }
 
-internal fun protectSentenceBoundariesInAbbreviations(text: String): String {
-    if (text.isBlank()) {
-        return text
+// This is a same-length copy used only for finding utterance boundaries. Never
+// pass the masked string to the engine or use it as displayed text.
+internal fun speechBoundaryMask(text: String): String {
+    val mask = text.toCharArray()
+    fun protect(start: Int, end: Int) = mask.fill('\u2024', start, end)
+    forEachAbbreviation(text) { match, rule ->
+        val end = match.range.last + 1
+        protect(match.range.first, if (rule.canEndSentence && endsSentence(text, end)) end - 1 else end)
     }
-
-    var protected = text
-    SENTENCE_BOUNDARY_PROTECTED_REGEXES.forEach { regex ->
-        protected = regex.replace(protected) { match ->
-            match.value.replace('.', SENTENCE_BOUNDARY_PLACEHOLDER)
-        }
+    BOUNDARY_ONLY.findAll(text).forEach { match ->
+        val last = match.range.last
+        protect(match.range.first, if (endsSentence(text, last + 1)) last else last + 1)
     }
-
-    return protected
+    personalNames(text).forEach { protect(it.range.first, it.range.last + 1) }
+    UserPronunciationRules.hints(text).forEach { hint ->
+        // Preserve terminal punctuation on a rule but never split inside it.
+        val last = hint.end - 1
+        protect(hint.start, if (text[last] in ".!?" && endsSentence(text, hint.end)) last else hint.end)
+    }
+    return mask.concatToString()
 }
 
-private data class AbbreviationPronunciationRule(
-    val regex: Regex,
-    val spokenText: String
+private val SENTENCE_START = Regex("""(?:The|A|An|I|We|He|She|It|They|This|That|These|Those|There|Then|Next|But|However|Another)\b""")
+private val CLOSERS = "\"'\u201d\u2019)]"
+private fun endsSentence(text: String, end: Int): Boolean {
+    var next = end
+    while (next < text.length && text[next] in CLOSERS) next++
+    if (next == text.length || text[next] == '\n') return true
+    if (!text[next].isWhitespace()) return false
+    while (next < text.length && text[next].isWhitespace()) next++
+    return next == text.length || SENTENCE_START.matchesAt(text, next)
+}
+
+private val DOTTED_ACRONYM_REGEX = Regex("""(?<![\p{L}\d])(?:[A-Z]\.){2,}(?![\p{L}\d])""")
+private val BOUNDARY_ONLY = Regex("""(?i)(?<![\p{L}\d])(?:(?:[a-z]\.){2,}|(?:st|sr|jr)\.)(?![\p{L}\d])""")
+
+private const val NAME_SPACE = """[\p{Zs}\t]+"""
+private val PERSONAL_NAME = Regex(
+    """(?<![\p{L}\d])(\p{Lu}[\p{L}'\u2019-]*\p{Ll})$NAME_SPACE((?:[A-Zv]\.$NAME_SPACE)+)(\p{Lu}[\p{L}'\u2019-]*\p{Ll})\b"""
 )
+private val NUMBER_LABELS = setOf("chapter", "volume", "part", "section", "appendix", "act", "book", "type", "level", "class", "grade")
+private val REGNAL_TITLE = Regex("""(?i)\b(?:king|queen|pope|emperor)\s+$""")
+private fun personalNames(text: String) = PERSONAL_NAME.findAll(text).filter { match ->
+    match.groupValues[1].lowercase() !in NUMBER_LABELS &&
+        !SENTENCE_START.matches(match.groupValues[3]) &&
+        !REGNAL_TITLE.containsMatchIn(text.substring((match.range.first - 12).coerceAtLeast(0), match.range.first))
+}
 
-private val COMMON_ABBREVIATION_PRONUNCIATIONS = listOf(
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])mr\.(?![\p{L}\d])"""),
-        spokenText = "Mister"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])mrs\.(?![\p{L}\d])"""),
-        spokenText = "Misses"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])ms\.(?![\p{L}\d])"""),
-        spokenText = "Miss"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])dr\.(?![\p{L}\d])"""),
-        spokenText = "Doctor"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])prof\.(?![\p{L}\d])"""),
-        spokenText = "Professor"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])u\.s\.(?:a\.)?(?![\p{L}\d])"""),
-        spokenText = "United States"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])u\.k\.(?![\p{L}\d])"""),
-        spokenText = "United Kingdom"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])e\.u\.(?![\p{L}\d])"""),
-        spokenText = "European Union"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])u\.n\.(?![\p{L}\d])"""),
-        spokenText = "United Nations"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])e\.g\.(?![\p{L}\d])"""),
-        spokenText = "for example"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])i\.e\.(?![\p{L}\d])"""),
-        spokenText = "that is"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])etc\.(?![\p{L}\d])"""),
-        spokenText = "et cetera"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])ph\.d\.(?![\p{L}\d])"""),
-        spokenText = "P H D"
-    ),
-    AbbreviationPronunciationRule(
-        regex = Regex("""(?i)(?<![\p{L}\d])m\.d\.(?![\p{L}\d])"""),
-        spokenText = "M D"
-    )
-)
+private val INITIAL = Regex("""[A-Zv]\.""")
+private val LETTER_NAMES = "ay bee cee dee ee eff gee aitch eye jay kay el em en oh pee cue ar ess tee you vee double-you ex why zee".split(" ")
 
-private val DOTTED_ACRONYM_REGEX =
-    Regex("""(?<![\p{L}\d])(?:[A-Z]\.){2,}(?![\p{L}\d])""")
+private data class Abbreviation(val spokenText: String, val canEndSentence: Boolean, val beforeNumber: Boolean)
 
-private val SENTENCE_BOUNDARY_PROTECTED_REGEXES = listOf(
-    DOTTED_ACRONYM_REGEX,
-    // Lower-case dotted forms: "a.m.", "p.m.", "e.g.", "i.e.".
-    Regex("""(?<![\p{L}\d])(?:[a-z]\.){2,}(?![\p{L}\d])"""),
-    Regex(
-        """(?i)(?<![\p{L}\d])(?:e\.g|i\.e|ph\.d|m\.d|et al|etc|mr|mrs|ms|dr|prof|sr|jr|st|vs|no|fig|figs|eq|ref|refs|vol|pp|approx|cf|gen|gov|sen|rep|rev|lt|col|sgt|capt)\.(?![\p{L}\d])"""
-    )
-)
+private val abbreviations: Map<String, Abbreviation> = buildMap {
+    fun group(vararg entries: Pair<String, String>, canEndSentence: Boolean = false, beforeNumber: Boolean = false) {
+        for ((token, spoken) in entries) put(token, Abbreviation(spoken, canEndSentence, beforeNumber))
+    }
+    group("mr" to "Mister", "mrs" to "Misses", "ms" to "Miss", "dr" to "Doctor", "prof" to "Professor",
+        "sen" to "Senator", "rep" to "Representative", "gov" to "Governor", "lt" to "Lieutenant",
+        "sgt" to "Sergeant", "capt" to "Captain", "gen" to "General", "col" to "Colonel", "rev" to "Reverend",
+        "vs" to "versus", "approx" to "approximately", "cf" to "compare", "e.g" to "for example", "i.e" to "that is")
+    group("et al" to "and colleagues", "a.m" to "A M", "p.m" to "P M", "etc" to "et cetera", "ph.d" to "P H D",
+        "m.d" to "M D", "u.s" to "United States", "u.s.a" to "United States", "u.k" to "United Kingdom",
+        "e.u" to "European Union", "u.n" to "United Nations", canEndSentence = true)
+    group("no" to "number", "vol" to "volume", "fig" to "Figure", "figs" to "Figures", "eq" to "equation",
+        "eqs" to "equations", "ref" to "reference", "refs" to "references", "pp" to "pages",
+        "jan" to "January", "feb" to "February", "mar" to "March", "apr" to "April", "jun" to "June",
+        "jul" to "July", "aug" to "August", "sep" to "September", "sept" to "September", "oct" to "October",
+        "nov" to "November", "dec" to "December", beforeNumber = true)
+}
 
-private const val SENTENCE_BOUNDARY_PLACEHOLDER = '\u2024'
+private val abbreviationTokens = abbreviations.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
+private val abbreviationPattern = Regex("""(?i)(?<![\p{L}\d])($abbreviationTokens)\.(?!\p{L})""")
+private inline fun forEachAbbreviation(text: String, visit: (MatchResult, Abbreviation) -> Unit) {
+    if ('.' !in text) return
+    for (match in abbreviationPattern.findAll(text)) {
+        val end = match.range.last + 1
+        val rule = abbreviations[match.groupValues[1].lowercase()] ?: continue
+        if (rule.beforeNumber) {
+            var next = end
+            while (next < text.length && text[next].isWhitespace()) next++
+            if (text.getOrNull(next)?.isDigit() != true) continue
+        } else if (text.getOrNull(end)?.isDigit() == true) continue
+        visit(match, rule)
+    }
+}

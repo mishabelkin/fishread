@@ -349,33 +349,44 @@ class ReaderStorageRepository(
         }
     }
 
-    fun saveReadingProgress(sourceLabel: String, blockIndex: Int, scrollOffset: Int) {
-        withStorageLock {
-            val json = JSONObject()
-                .put("blockIndex", blockIndex)
-                .put("scrollOffset", scrollOffset)
-            val serialized = json.toString()
-            val editor = progressPrefs.edit()
-            progressKeysFor(sourceLabel).forEach { key ->
-                editor.putString(key, serialized)
-            }
-            editor.commit()
-        }
+    fun saveReadingProgress(sourceLabel: String, blockIndex: Int, scrollOffset: Int, atHeader: Boolean = false) {
+        val value = JSONObject().put("blockIndex", blockIndex).put("scrollOffset", scrollOffset)
+            .put("atHeader", atHeader).toString()
+        val editor = progressPrefs.edit()
+        progressKeysFor(sourceLabel).forEach { editor.putString(it, value) }
+        editor.apply()
     }
 
-    fun readingProgressFor(sourceLabel: String): ReadingProgress? {
-        return withStorageLock {
-            progressKeysFor(sourceLabel)
-                .firstNotNullOfOrNull { key ->
-                    val raw = progressPrefs.getString(key, null) ?: return@firstNotNullOfOrNull null
+    fun readingProgressFor(sourceLabel: String): ReadingProgress? =
+        progressKeysFor(sourceLabel).firstNotNullOfOrNull { key ->
+            progressPrefs.getString(key, null)?.let { raw ->
+                runCatching {
+                    val json = JSONObject(raw)
+                    val block = json.getInt("blockIndex")
+                    val offset = json.getInt("scrollOffset")
+                    ReadingProgress(block, offset, json.optBoolean("atHeader", block == 0 && offset == 0))
+                }.getOrNull()
+            }
+        }
+
+    internal fun speechCheckpoints(sourceLabel: String): SpeechCheckpoints {
+        val keys = progressKeysFor(sourceLabel).map { "speech_$it" }
+        return object : SpeechCheckpoints {
+            override fun read(): SpeechPlace? = keys.firstNotNullOfOrNull { key ->
+                progressPrefs.getString(key, null)?.let { raw ->
                     runCatching {
                         val json = JSONObject(raw)
-                        ReadingProgress(
-                            blockIndex = json.optInt("blockIndex", 0),
-                            scrollOffset = json.optInt("scrollOffset", 0)
-                        )
+                        SpeechPlace(json.getInt("blockIndex"), json.getInt("charOffset"))
                     }.getOrNull()
                 }
+            } ?: readingProgressFor(sourceLabel)?.takeUnless { it.atHeader }?.let { SpeechPlace(it.blockIndex, 0) }
+
+            override fun save(place: SpeechPlace) {
+                val value = JSONObject().put("blockIndex", place.blockIndex).put("charOffset", place.charOffset).toString()
+                val editor = progressPrefs.edit()
+                keys.forEach { editor.putString(it, value) }
+                editor.apply()
+            }
         }
     }
 
@@ -544,20 +555,20 @@ class ReaderStorageRepository(
                 cacheFile.delete()
                 return@runCatching null
             }
+            val kind = json.optString("kind").takeIf { it.isNotBlank() }?.let { DocumentKind.valueOf(it) }
+                ?: inferDocumentKind(sourceLabel)
+            val webBody = kind == DocumentKind.WEB
             ReaderDocument(
                 title = json.getString("title"),
                 sourceLabel = json.getString("sourceLabel"),
-                kind = json.optString("kind")
-                    .takeIf { it.isNotBlank() }
-                    ?.let { DocumentKind.valueOf(it) }
-                    ?: inferDocumentKind(sourceLabel),
+                kind = kind,
                 pageCount = json.getInt("pageCount"),
                 paragraphCount = json.getInt("paragraphCount"),
                 headingCount = json.getInt("headingCount"),
                 metadataBlocks = jsonToBlocks(json.optJSONArray("metadataBlocks")),
                 footnoteBlocks = jsonToBlocks(json.optJSONArray("footnoteBlocks")),
-                blocks = jsonToBlocks(json.optJSONArray("blocks")),
-                presentation = jsonToPresentation(json.optJSONObject("presentation")),
+                blocks = jsonToBlocks(json.optJSONArray("blocks"), webBody),
+                presentation = jsonToPresentation(json.optJSONObject("presentation"), webBody),
                 cleanupDiagnostics = jsonToCleanupDiagnostics(json.optJSONObject("cleanupDiagnostics")),
                 summary = jsonToSummary(json.optJSONObject("summary"))
             )
@@ -589,7 +600,7 @@ class ReaderStorageRepository(
 
     private fun clearReadingProgress(sourceLabel: String) {
         val editor = progressPrefs.edit()
-        progressKeysFor(sourceLabel).forEach(editor::remove)
+        progressKeysFor(sourceLabel).forEach { editor.remove(it).remove("speech_$it") }
         editor.commit()
     }
 
@@ -784,7 +795,7 @@ class ReaderStorageRepository(
         }
     }
 
-    private fun jsonToBlocks(array: JSONArray?): List<ReaderBlock> {
+    private fun jsonToBlocks(array: JSONArray?, webBody: Boolean = false): List<ReaderBlock> {
         if (array == null) {
             return emptyList()
         }
@@ -792,23 +803,22 @@ class ReaderStorageRepository(
         return buildList {
             for (index in 0 until array.length()) {
                 val item = array.getJSONObject(index)
-                add(
-                    ReaderBlock(
-                        type = ReaderBlockType.valueOf(item.getString("type")),
-                        text = item.getString("text")
-                    )
-                )
+                val text = item.getString("text")
+                // Older caches include player controls. An empty metadata slot is
+                // neither rendered nor spoken, and preserves saved block indices.
+                add(if (webBody && isEmbedCopyNotice(text)) ReaderBlock(ReaderBlockType.Metadata, "")
+                    else ReaderBlock(ReaderBlockType.valueOf(item.getString("type")), text))
             }
         }
     }
 
-    private fun jsonToPresentation(json: JSONObject?): ReaderPresentation? {
+    private fun jsonToPresentation(json: JSONObject?, webBody: Boolean): ReaderPresentation? {
         if (json == null) {
             return null
         }
 
         val modelId = json.optString("modelId").takeIf { it.isNotBlank() } ?: return null
-        val blocks = jsonToBlocks(json.optJSONArray("blocks"))
+        val blocks = jsonToBlocks(json.optJSONArray("blocks"), webBody)
         if (blocks.isEmpty()) {
             return null
         }

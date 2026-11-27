@@ -78,6 +78,25 @@ class ReaderStorageRepositoryCacheTest {
         assertEquals(sourceLabel, restored?.sourceLabel)
     }
 
+    @Test fun existingWebCaptureHidesEmbedControlWithoutShiftingTextOrPlaybackIndices() {
+        val repository = ReaderStorageRepository(RuntimeEnvironment.getApplication())
+        val source = "https://example.org/golf-course"
+        val doc = remoteWebDocument(source, 3, 300)
+        val notice = ReaderBlock(ReaderBlockType.Heading, "YOU MAY ALSO LIKE Embed code copied to clipboard")
+        val original = listOf(doc.blocks[1], notice, doc.blocks[2], doc.blocks[3])
+        for (withPresentation in listOf(false, true)) {
+            repository.saveDocumentCache(doc.copy(blocks = original, presentation =
+                if (withPresentation) ReaderPresentation("local", 1, blocks = original) else null))
+            val restored = requireNotNull(repository.loadUsableCachedDocumentForSource(source))
+            assertEquals(original.filterIndexed { i, _ -> i != 1 }, restored.bodyBlocks.filter { it.text.isNotBlank() })
+            assertEquals(original[2], restored.displayBlocks[2])
+            assertEquals(listOf(0, 2, 3), buildSpeechSegments(restored.displayBlocks).map { it.blockIndex }.distinct())
+        }
+        val pdf = doc.copy(kind = DocumentKind.PDF, sourceLabel = "content://documents/control-guide", blocks = original)
+        repository.saveDocumentCache(pdf)
+        assertEquals(original, repository.loadUsableCachedDocumentForSource(pdf.sourceLabel)?.displayBlocks)
+    }
+
     private fun remoteWebDocument(
         sourceLabel: String,
         paragraphCount: Int,

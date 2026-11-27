@@ -17,12 +17,19 @@ internal object UserPronunciationRules {
     @Volatile
     private var compiled: List<CompiledRule> = emptyList()
 
-    fun set(rules: List<PronunciationRule>) {
+    private var configured = emptyList<PronunciationRule>()
+    @Volatile var revision = 0L
+        private set
+
+    @Synchronized fun set(rules: List<PronunciationRule>) {
+        if (rules == configured) return
         compiled = rules
             .filter { it.word.isNotBlank() && it.spokenAs.isNotBlank() }
             // Longer words first, so "GPT-4o" wins over "GPT".
             .sortedByDescending { it.word.length }
             .map { rule -> CompiledRule(pronunciationRuleRegex(rule.word), rule.spokenAs.trim()) }
+        configured = rules.toList()
+        revision++
     }
 
     fun hints(text: String): List<SpeechPronunciationHint> {
@@ -52,9 +59,12 @@ internal object UserPronunciationRules {
 // Whole-word match. A rule written in lower case matches any capitalisation
 // ("kubernetes" also fixes "Kubernetes"); a rule with capitals matches exactly,
 // so a fix for "US" never changes the word "us".
+private val PHRASE_SPACE = Regex("""[\s\p{Zs}]+""")
+
 internal fun pronunciationRuleRegex(word: String): Regex {
     val trimmed = word.trim()
-    val pattern = """(?<![\p{L}\p{N}])${Regex.escape(trimmed)}(?![\p{L}\p{N}])"""
+    val literal = trimmed.split(PHRASE_SPACE).joinToString(PHRASE_SPACE.pattern) { Regex.escape(it) }
+    val pattern = """(?<![\p{L}\p{N}])$literal(?![\p{L}\p{N}])"""
     return if (trimmed.any { it.isUpperCase() }) {
         Regex(pattern)
     } else {

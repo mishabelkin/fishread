@@ -38,6 +38,74 @@ class ArticleOpeningRegressionTest {
         }
     }
 
+    @Test fun pensionsCaptureUsesSameHeadlineAndDeckOnFreshOpenAndCacheReplay() {
+        // The first three blocks as saved by the phone, including their boundaries.
+        val menu = "Markets Coverage The latest news & analysis Across the Markets Economy Streetwise Stocks Quick Takes Market Data Your Money Newsletter Signup"
+        val title = "Pensions Trusted by Millions of Industrial Workers Make a Surprising Comeback"
+        val deck = "An ironworkers\u2019 retirement plan is now fully funded, thanks largely to the U.S. stock market\u2019s yearslong rally"
+        val url = "https://wsj.com/finance/investing/pensions-trusted-by-millions-of-industrial-workers-make-a-surprising-comeback-9937ea46"
+        val body = listOf(deck, lede, second)
+        val raw = listOf(menu, title) + body
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        val fresh = loader.loadFromPlainText(trimBrowserFallbackBlocks(raw, url).joinToString("\n\n"), sourceLabel = url)
+        val cached = fresh.copy(title = "Captured text", blocks = raw.mapIndexed { i, text ->
+            ReaderBlock(if (i == 1) ReaderBlockType.Heading else ReaderBlockType.Paragraph, text)
+        })
+        for (doc in listOf(fresh, cached)) {
+            assertEquals(title, doc.opening.headline)
+            assertEquals(body, doc.bodyBlocks.map { it.text })
+        }
+        assertEquals(2, cached.opening.firstBodyIndex)
+    }
+
+    @Test fun labelRunsAreOnlyRemovedWithAnIndependentlyConfirmedHeadline() {
+        val menu = "Arts & Culture News and analysis Film Music Theater Visual Arts Sign In"
+        val title = "A New Hall Opens"
+        val url = "https://example.org/culture/a-new-hall-opens"
+        val body = listOf(title, second)
+        assertEquals(body, trimTopicRailBeforeUrlHeadline(listOf(menu) + body, url))
+        for (intro in listOf("In the gallery, the button is marked Sign In", "Before we begin", lede)) {
+            val original = listOf(menu, intro) + body
+            assertEquals(original, trimTopicRailBeforeUrlHeadline(original, url))
+        }
+        val original = listOf(menu) + body
+        assertEquals(original, trimTopicRailBeforeUrlHeadline(original, "https://example.org/something-else"))
+    }
+
+    @Test fun embedCopyNoticeInMiddleOfGolfArticleIsSkippedInBrowserAndDom() {
+        val url = "https://wsj.com/lifestyle/east-potomac-golf-course-trump-renovation-e8920d92"
+        val title = "Anarchy Breaks Out at One of America\u2019s Most Beloved Public Golf Courses"
+        val deck = "No tees, no bathrooms, no problem. Locals are playing through as Trump\u2019s plan to upgrade Washington, D.C.\u2019s East Potomac track stall."
+        val after = "Estrella and his crew didn\u2019t need a reservation or even any money."
+        val prose = "The help page says \u201cEmbed code copied to clipboard\u201d when the reader presses the button."
+        for (notice in listOf("YOU MAY ALSO LIKE Embed code copied to clipboard", "Embed code copied", "Embed code copied to the clipboard.")) {
+            val expected = listOf(deck, after, prose)
+            val capture = listOf(title, deck, notice, after, prose)
+            assertEquals(listOf(title) + expected, trimBrowserFallbackBlocks(capture, url))
+            val html = "<article><h1>$title</h1><p>$deck</p><h2>$notice</h2><p>$after</p><p>$prose</p></article>"
+            val doc = ReaderDocumentLoader(RuntimeEnvironment.getApplication()).loadFromHtml(html, url)
+            assertEquals(expected, doc.bodyBlocks.map { it.text })
+        }
+    }
+
+    @Test fun embedNoticeIsSkippedAcrossPublishersAndWithoutABrowserUrl() {
+        val title = "Inside the Archive"
+        val first = "The town archive opened on Monday with interviews from more than forty local families."
+        val last = "The instructions say that the words 'Embed code copied' will appear after you press the button."
+        val notice = "YOU MAY ALSO LIKE: Embed code copied to the clipboard!"
+        val raw = listOf(title, first, notice, last)
+        val html = "<article><h1>$title</h1><p>$first</p><p>$notice</p><p>$last</p></article>"
+        val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
+        for (source in listOf("https://www.nytimes.com/test/archive", "https://sample.substack.com/p/archive",
+                "https://example.org/articles/archive", null)) {
+            assertEquals("capture: $source", listOf(title, first, last), trimBrowserFallbackBlocks(raw, source))
+            if (source != null) {
+                val doc = loader.loadFromHtml(html, source)
+                assertEquals("HTML: $source", listOf(first, last), doc.bodyBlocks.map { it.text })
+            }
+        }
+    }
+
     @Test fun spokenRibbonWithoutUrlKeepsTheFollowingProseEvenWithNoHeadline() {
         val parts = listOf("Nasdaq Russell 2000", "U.S. 10 Yr, 27/32, 4.863% falling",
             "Gold Bitcoin Crude Oil Dollar Index, 98.71, 0.04% rising")

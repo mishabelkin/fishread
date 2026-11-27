@@ -6,6 +6,14 @@ import org.junit.Test
 
 class ReaderCapturedTextTest {
 
+    @Test fun embedNoticeCannotBecomeTheTitleOrReappearThroughTheShortCaptureFallback() {
+        val notice = "Embed code copied"
+        val titleOnly = parseCapturedTextReaderContent("$notice\n\nA short dispatch", null, "Captured text")
+        assertEquals("A short dispatch", titleOnly.title)
+        assertEquals(listOf("A short dispatch"), titleOnly.blocks.map { it.text })
+        assertTrue(parseCapturedTextReaderContent(notice, null, "Captured text").blocks.isEmpty())
+    }
+
     @Test
     fun splitCapturedTextIntoParagraphs_mergesWrappedLinesAndDehyphenates() {
         val paragraphs = splitCapturedTextIntoParagraphs(

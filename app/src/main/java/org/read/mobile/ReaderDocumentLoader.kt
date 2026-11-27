@@ -3885,7 +3885,7 @@ internal fun parseCapturedTextReaderContent(
     providedTitle: String?,
     fallbackTitle: String
 ): CapturedTextReaderContent {
-    val paragraphs = splitCapturedTextIntoParagraphs(rawText)
+    val paragraphs = splitCapturedTextIntoParagraphs(rawText).filterNot(::isEmbedCopyNotice)
     val explicitTitle = providedTitle
         ?.replace(Regex("\\s+"), " ")
         ?.trim()
@@ -3933,13 +3933,13 @@ internal fun parseCapturedTextReaderContent(
     return CapturedTextReaderContent(
         title = title,
         metadataBlocks = metadataBlocks,
-        blocks = if (blocks.isNotEmpty()) {
+        blocks = if (blocks.isNotEmpty() || paragraphs.isEmpty()) {
             blocks
         } else {
             listOf(
                 ReaderBlock(
                     ReaderBlockType.Paragraph,
-                    splitCapturedTextIntoParagraphs(rawText).joinToString("\n\n").ifBlank { fallbackTitle }
+                    paragraphs.joinToString("\n\n")
                 )
             )
         }
@@ -4037,11 +4037,7 @@ private fun looksLikeCapturedTextMetadata(text: String): Boolean {
         return true
     }
 
-    val wordCount = normalized.split(Regex("\\s+")).count()
-    return wordCount <= 20 &&
-        normalized.count { it == ',' || it == ';' } >= 1 &&
-        normalized.count { it.isUpperCase() } >= 2 &&
-        !normalized.endsWith(".")
+    return isDelimitedAuthorByline(normalized)
 }
 
 private fun looksLikeCapturedTextHeading(text: String): Boolean {

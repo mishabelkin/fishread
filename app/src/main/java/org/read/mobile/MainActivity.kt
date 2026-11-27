@@ -1,4 +1,3 @@
-@file:OptIn(kotlinx.coroutines.FlowPreview::class)
 
 package org.read.mobile
 
@@ -138,6 +137,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -177,8 +177,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -188,7 +188,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import org.read.mobile.ui.theme.NightSlate
-import org.read.mobile.ui.theme.Sand
+import org.read.mobile.ui.theme.SilverMist
 import java.util.Locale
 import kotlin.math.roundToInt
 import org.read.mobile.ui.theme.LocalPdfReaderTheme
@@ -207,7 +207,7 @@ class MainActivity : ComponentActivity() {
         requestNotificationPermissionIfNeeded()
         val darkMode =
             (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-        window.statusBarColor = if (darkMode) NightSlate.toArgb() else Sand.toArgb()
+        window.statusBarColor = if (darkMode) NightSlate.toArgb() else SilverMist.toArgb()
         // Avoid replaying the original share/view intent on configuration changes.
         if (savedInstanceState == null) {
             handleIncomingIntent(intent)
@@ -367,7 +367,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val ttsController = rememberPdfTtsController()
     val cleanupController = rememberReaderCleanupController()
-    val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     var currentScreen by rememberSaveable { mutableStateOf(if (uiState.document != null) "document" else "history") }
     var autoOpenedDocumentSourceLabel by rememberSaveable { mutableStateOf<String?>(null) }
@@ -385,9 +384,15 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     var bookmarkMenuExpanded by rememberSaveable { mutableStateOf(false) }
     var clearCacheDialogOpen by rememberSaveable { mutableStateOf(false) }
     var textSelectionMode by rememberSaveable { mutableStateOf(false) }
+    val readingDocument = uiState.document?.takeIf {
+        showDocument && !textSelectionMode && !uiState.isLoading && uiState.errorMessage == null
+    }
+    val listState = if (readingDocument != null) {
+        rememberArticleListState(readingDocument, viewModel::readingProgressFor, viewModel::saveReadingProgress)
+    } else key(currentScreen) { rememberLazyListState() }
     var paperDetailsExpanded by rememberSaveable(uiState.document?.sourceLabel) { mutableStateOf(false) }
-    var pendingCurrentJump by remember { mutableStateOf(false) }
-    var pendingDocumentJumpBlockIndex by remember { mutableStateOf<Int?>(null) }
+    var pendingCurrentJump by remember(uiState.document?.sourceLabel) { mutableStateOf(false) }
+    var pendingDocumentJumpBlockIndex by remember(uiState.document?.sourceLabel) { mutableStateOf<Int?>(null) }
     var readerLongPressTarget by remember { mutableStateOf<ReaderLongPressTarget?>(null) }
     var pronunciationWordToFix by remember { mutableStateOf<String?>(null) }
     var accessibilityServiceEnabled by remember { mutableStateOf(isReadAccessibilityServiceEnabled(context)) }
@@ -545,11 +550,12 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         ttsController.clearStatus()
     }
 
-    LaunchedEffect(ttsController.manualNavigationVersion, currentScreen, playbackMatchesVisibleDocument) {
-        if (!showDocument || !playbackMatchesVisibleDocument || ttsController.manualNavigationVersion == 0L) {
-            return@LaunchedEffect
+    LaunchedEffect(uiState.document?.sourceLabel, ttsController.playbackDocumentId) {
+        if (!playbackMatchesVisibleDocument) return@LaunchedEffect
+        // A seek is an event, not a position to reapply when returning from History.
+        snapshotFlow { ttsController.manualNavigationVersion }.drop(1).collect { version ->
+            if (version != 0L && currentScreen == "document" && !textSelectionMode) pendingCurrentJump = true
         }
-        pendingCurrentJump = true
     }
 
     LaunchedEffect(uiState.document?.sourceLabel) {
@@ -617,7 +623,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
 
-    LaunchedEffect(showDocument, currentScreen, textSelectionMode) {
+    LaunchedEffect(listState, showDocument, currentScreen, textSelectionMode) {
         if (!showDocument) {
             visibleRange = null
             firstVisibleAbsoluteIndex = 0
@@ -641,55 +647,13 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             }
     }
 
-    LaunchedEffect(
-        uiState.document?.sourceLabel,
-        currentScreen,
-        pendingDocumentJumpBlockIndex,
-        uiState.pendingBookmark?.sourceLabel,
-        uiState.pendingBookmark?.blockIndex,
-        uiState.pendingBookmark?.charOffset,
-        uiState.pendingBookmark?.createdAt
-    ) {
-        val document = uiState.document ?: return@LaunchedEffect
-        if (!showDocument) {
-            return@LaunchedEffect
-        }
-
-        val pendingBookmark = uiState.pendingBookmark?.takeIf { it.sourceLabel == document.sourceLabel }
-        val progress = viewModel.readingProgressFor(document.sourceLabel)
-        val targetBlockIndex = pendingBookmark?.blockIndex ?: pendingDocumentJumpBlockIndex ?: progress?.blockIndex ?: 0
-        val targetIndex = if (pendingBookmark == null && pendingDocumentJumpBlockIndex == null &&
-            (progress == null || (progress.blockIndex == 0 && progress.scrollOffset == 0))) 0
-            else documentListIndexForBlock(document, targetBlockIndex)
-        val targetOffset = if (targetIndex == 0 || pendingBookmark != null || pendingDocumentJumpBlockIndex != null) 0 else (progress?.scrollOffset ?: 0)
-        listState.scrollToItem(targetIndex, targetOffset)
-        if (pendingBookmark != null || pendingDocumentJumpBlockIndex != null) {
-            // Clearing the jump re-runs this effect, which restores the saved
-            // position. The debounced saver has not caught up yet, so record the
-            // jump target now — otherwise the list snaps back to the old spot.
-            viewModel.saveReadingProgress(document.sourceLabel, targetBlockIndex, 0)
-        }
-        if (pendingBookmark != null) {
-            viewModel.clearPendingBookmark()
-        }
-        if (pendingDocumentJumpBlockIndex != null) {
-            pendingDocumentJumpBlockIndex = null
-        }
-    }
-
-    LaunchedEffect(uiState.document?.sourceLabel, currentScreen) {
-        val document = uiState.document ?: return@LaunchedEffect
-        if (!showDocument) {
-            return@LaunchedEffect
-        }
-
-        snapshotFlow { listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset }
-            .distinctUntilChanged()
-            .debounce(160L)
-            .collect { (absoluteIndex, scrollOffset) ->
-                val blockIndex = documentBlockForListIndex(document, absoluteIndex)
-                viewModel.saveReadingProgress(document.sourceLabel, blockIndex ?: 0, if (blockIndex == null) 0 else scrollOffset)
-            }
+    LaunchedEffect(listState, uiState.pendingBookmark, pendingDocumentJumpBlockIndex) {
+        val document = readingDocument ?: return@LaunchedEffect
+        val bookmark = uiState.pendingBookmark?.takeIf { it.sourceLabel == document.sourceLabel }
+        val target = bookmark?.blockIndex ?: pendingDocumentJumpBlockIndex ?: return@LaunchedEffect
+        listState.scrollToItem(documentListIndexForBlock(document, target))
+        if (bookmark != null) viewModel.clearPendingBookmark()
+        pendingDocumentJumpBlockIndex = null
     }
 
     LaunchedEffect(pendingCurrentJump, currentScreen, currentSpeechAbsoluteIndex) {
@@ -6186,6 +6150,7 @@ private class ReaderCleanupController(context: android.content.Context) {
 
 private class PdfTtsController(context: android.content.Context) {
     private val appContext = context.applicationContext
+    private val positionRepository by lazy { ReaderStorageRepository(appContext as android.app.Application) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val speechSettingsRepository = SpeechSettingsRepository(appContext)
     private var currentDocumentId: String? = null
@@ -6248,7 +6213,7 @@ private class PdfTtsController(context: android.content.Context) {
     var continueWithReadingList by mutableStateOf(speechSettingsRepository.continueWithReadingList())
         private set
 
-    var pronunciationRules by mutableStateOf(speechSettingsRepository.pronunciationRules())
+    var pronunciationRules by mutableStateOf(speechSettingsRepository.pronunciationRules().also(UserPronunciationRules::set))
         private set
 
     fun updateContinueWithReadingList(enabled: Boolean) {
@@ -6390,7 +6355,7 @@ private class PdfTtsController(context: android.content.Context) {
         }
 
         currentDocumentId = documentId
-        ReaderPlaybackStore.loadDocument(document)
+        ReaderPlaybackStore.loadDocument(document, positionRepository)
         // Opening a document is the strongest signal that play is imminent: bind the
         // TTS engine now so the play tap does not pay the cold-start.
         ReaderPlaybackService.warmUp(appContext)

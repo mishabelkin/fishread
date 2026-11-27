@@ -126,6 +126,9 @@ data class PreviousDocumentEntry(
     val title: String
 )
 
+internal fun ReaderDocument.asPreviousDocument(untitledLabel: String) =
+    PreviousDocumentEntry(sourceLabel, opening.headline ?: untitledLabel)
+
 data class ReadingListEntry(
     val title: String,
     val summary: String,
@@ -148,7 +151,8 @@ data class BookmarkEntry(
 
 data class ReadingProgress(
     val blockIndex: Int,
-    val scrollOffset: Int
+    val scrollOffset: Int,
+    val atHeader: Boolean = false
 )
 
 data class CacheSummary(

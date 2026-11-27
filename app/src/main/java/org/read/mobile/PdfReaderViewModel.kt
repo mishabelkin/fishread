@@ -11,7 +11,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.distinctUntilChangedBy
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
@@ -184,15 +184,16 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         // states (document == null) and in-place updates of the same document
         // (cleanup, summary) do not count.
         viewModelScope.launch {
+            val untitled = app.getString(R.string.label_previous_article)
             _uiState
-                .map { it.document }
-                .distinctUntilChangedBy { it?.sourceLabel }
+                .map { it.document?.asPreviousDocument(untitled) }
+                .distinctUntilChanged()
                 .collect { document ->
                     if (document == null) {
                         return@collect
                     }
                     val previous = lastShownDocument
-                    lastShownDocument = PreviousDocumentEntry(document.sourceLabel, document.title)
+                    lastShownDocument = document
                     if (previous == null || previous.sourceLabel == document.sourceLabel) {
                         return@collect
                     }
@@ -542,8 +543,8 @@ class PdfReaderViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveReadingProgress(sourceLabel: String, blockIndex: Int, scrollOffset: Int) {
-        repository.saveReadingProgress(sourceLabel, blockIndex, scrollOffset)
+    fun saveReadingProgress(sourceLabel: String, progress: ReadingProgress) {
+        repository.saveReadingProgress(sourceLabel, progress.blockIndex, progress.scrollOffset, progress.atHeader)
     }
 
     fun readingProgressFor(sourceLabel: String): ReadingProgress? {

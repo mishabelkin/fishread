@@ -57,6 +57,14 @@ class SummaryPanelRenderTest {
                     view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else 180))
                 val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
                 view.draw(Canvas(bitmap))
+                if (!expanded) {
+                    fun blueMinusGreen(pixel: Int) = android.graphics.Color.blue(pixel) - android.graphics.Color.green(pixel)
+                    // Sample blank insets, not the text, icon, or divider.
+                    val titleWash = bitmap.getPixel(view.width * 2 / 3, 5)
+                    val actionStrip = bitmap.getPixel(view.width * 2 / 3, view.height - 5)
+                    assertTrue("Summary strip should be visibly bluer than the title in $name",
+                        blueMinusGreen(actionStrip) - blueMinusGreen(titleWash) >= 5)
+                }
                 val file = File("build/reports/summary-panel", "$name.png")
                 file.parentFile?.mkdirs()
                 file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }

@@ -86,4 +86,14 @@ class ReaderOpeningTest {
         assertEquals("A very short dispatch.", ReaderPlaybackStore.currentSegmentText())
         assertEquals(0, documentListIndexForBlock(article, ReaderPlaybackStore.currentBlockIndex()))
     }
+
+    @Test fun backLabelUsesPanelHeadlineOrPreviousArticleButAlwaysKeepsNavigationTarget() {
+        val fallback = "Previous article"
+        val previous = doc("Captured text", h("The earlier story"), p("The article begins."))
+        assertEquals(PreviousDocumentEntry(previous.sourceLabel, "The earlier story"), previous.asPreviousDocument(fallback))
+        for (title in listOf("Captured text", "example.org/story", "")) {
+            val unnamed = previous.copy(title = title, blocks = listOf(p("Just the article text.")))
+            assertEquals(PreviousDocumentEntry(unnamed.sourceLabel, fallback), unnamed.asPreviousDocument(fallback))
+        }
+    }
 }

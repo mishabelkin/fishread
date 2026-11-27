@@ -1,6 +1,7 @@
 package org.read.mobile
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.Subject
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -30,7 +32,14 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
@@ -85,11 +94,15 @@ internal fun ReaderSummaryPanel(
     val canExpand = expanded || active || savedSummary != null || document.metadataBlocks.isNotEmpty() ||
         document.cleanupDiagnostics != null || document.presentation != null
     val colors = MaterialTheme.colorScheme
-    val actionSurface = lerp(colors.surface, colors.secondaryContainer, 0.4f)
+    val dark = colors.surface.luminance() < 0.4f
+    val summaryBlue = if (dark) Color(0xFF8EAEDE) else Color(0xFF5378AA)
+    val actionSurface = lerp(colors.surface, summaryBlue, if (dark) 0.23f else 0.19f)
+    val summarySurface = lerp(colors.surface, summaryBlue, 0.06f)
     OutlinedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, colors.outlineVariant)) {
         Column {
-            Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 10.dp),
+            Row(Modifier.fillMaxWidth().titlePanelWash(colors.surface)
+                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 10.dp),
                 verticalAlignment = Alignment.Top) {
                 Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     link?.let { source ->
@@ -109,7 +122,7 @@ internal fun ReaderSummaryPanel(
                         tint = if (saved) colors.primary else secondary, modifier = Modifier.size(20.dp))
                 }
             }
-            HorizontalDivider(color = colors.outlineVariant)
+            HorizontalDivider(color = lerp(actionSurface, summaryBlue, 0.42f))
             Row(Modifier.fillMaxWidth().background(actionSurface),
                 verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f).clickable(enabled = !active, role = Role.Button) {
@@ -123,7 +136,12 @@ internal fun ReaderSummaryPanel(
                         SummaryAction.Generating -> Unit
                     }
                 }.heightIn(min = 48.dp).padding(horizontal = 16.dp, vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.size(28.dp).background(lerp(actionSurface, summaryBlue, 0.22f), RoundedCornerShape(7.dp)),
+                        contentAlignment = Alignment.Center) {
+                        Icon(Icons.AutoMirrored.Rounded.Subject, contentDescription = null,
+                            tint = colors.onSecondaryContainer, modifier = Modifier.size(18.dp))
+                    }
                     Column(Modifier.weight(1f)) {
                         Text(stringResource(when (action) {
                             SummaryAction.Generate -> R.string.action_summarize
@@ -144,7 +162,8 @@ internal fun ReaderSummaryPanel(
                         stringResource(if (expanded) R.string.summary_collapse else R.string.summary_expand), tint = secondary)
                 }
             }
-            if (expanded || active) Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+            if (expanded || active) Column(Modifier.fillMaxWidth().background(summarySurface)
+                .padding(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (active) SummaryProgressIndicator(
                     label = uiState.summaryProgressLabel ?: stringResource(R.string.label_summarizing),
@@ -176,5 +195,20 @@ internal fun ReaderSummaryPanel(
                 }
             }
         }
+    }
+}
+
+// A quiet waterline on the title only; the action strip keeps its usual control color.
+private fun Modifier.titlePanelWash(surface: Color) = clipToBounds().drawWithCache {
+    val dark = surface.luminance() < 0.4f
+    val seaGlass = if (dark) Color(0xFF83C8BC) else Color(0xFF408C83)
+    val wash = Brush.horizontalGradient(listOf(
+        lerp(surface, seaGlass, 0.07f), lerp(surface, seaGlass, 0.20f)))
+    val ink = seaGlass.copy(alpha = if (dark) 0.13f else 0.14f)
+    val center = Offset(size.width + 16.dp.toPx(), size.height + 24.dp.toPx())
+    val ripple = Stroke(width = 1.dp.toPx())
+    onDrawBehind {
+        drawRect(wash)
+        for (radius in 48..108 step 20) drawCircle(ink, radius.dp.toPx(), center, style = ripple)
     }
 }

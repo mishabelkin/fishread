@@ -369,16 +369,16 @@
     <string name="message_queue_opening_next">Opening the next article from To read…</string>
     <string name="message_queue_now_reading">Now reading: %1$s</string>
     <string name="options_pronunciations_title">Pronunciations</string>
-    <string name="options_pronunciations_detail">Words read aloud your way. Long-press a word in the reader to add one.</string>
+    <string name="options_pronunciations_detail">Long-press a word in the reader to fix how it or a whole phrase is read.</string>
     <string name="options_pronunciation_rule_row">%1$s → %2$s</string>
     <string name="action_pronunciation_add">Add pronunciation</string>
     <string name="action_pronunciation_preview">Listen</string>
     <string name="action_pronunciation_delete">Delete pronunciation for %1$s</string>
     <string name="action_pronunciation_save">Save</string>
     <string name="pronunciation_dialog_title">Fix pronunciation</string>
-    <string name="pronunciation_dialog_word">Word as written</string>
+    <string name="pronunciation_dialog_word">Word or phrase as written</string>
     <string name="pronunciation_dialog_spoken_as">Say it as</string>
-    <string name="pronunciation_dialog_hint">Spell it the way it sounds, e.g. \"G P T four\" or \"kew ber NET eez\".</string>
+    <string name="pronunciation_dialog_hint">For example, enter \"Vladimir V. Putin\" above and \"Vladimir vee Putin\" here.</string>
     <string name="message_pronunciation_saved">Pronunciation saved for %1$s.</string>
     <string name="action_bookmark_here">Bookmark here</string>
     <string name="action_remove_bookmark_here">Remove bookmark</string>
@@ -386,6 +386,7 @@
     <string name="action_fix_pronunciation_detail">Change how “%1$s” is read aloud</string>
     <string name="action_back_to_previous_document">← %1$s</string>
     <string name="message_returned_to_document">Back to %1$s</string>
+    <string name="label_previous_article">Previous article</string>
     <string name="action_listen_to_summary">Listen</string>
     <string name="action_stop_summary_speech">Stop</string>
     <string name="message_tts_engine_not_responding">The speech engine is not responding. Tap play to try again.</string>

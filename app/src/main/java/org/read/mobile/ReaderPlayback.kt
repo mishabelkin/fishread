@@ -39,19 +39,48 @@ private val WORD_UNIT_REGEX = Regex("""\b[\p{L}\p{N}][\p{L}\p{N}'’\-]*\b""")
 // 300 chars covers nearly all news prose; only genuinely long sentences clause-split.
 private const val MAX_SPEECH_SEGMENT_CHARS = 300
 
+internal data class SpeechPlace(val blockIndex: Int, val charOffset: Int)
+
+internal interface SpeechCheckpoints {
+    fun read(): SpeechPlace?
+    fun save(place: SpeechPlace)
+}
+
 object ReaderPlaybackStore {
     private val lock = Any()
     private val _uiState = MutableStateFlow(PlaybackUiState())
     val uiState: StateFlow<PlaybackUiState> = _uiState.asStateFlow()
 
     private var segments: List<SpeechSegment> = emptyList()
+    private var sourceBlocks = emptyList<ReaderBlock>()
+    private var sourceFirstBlock = 0
+    private var segmentRulesRevision = 0L
     private var cumulativeSegmentUnits: IntArray = intArrayOf(0)
     private var cumulativeSegmentWordUnits: IntArray = intArrayOf(0)
     private var totalSegmentUnits: Int = 0
     private var totalSegmentWordUnits: Int = 0
+    private var checkpoints: SpeechCheckpoints? = null
+    private var lastCheckpoint: SpeechPlace? = null
+
+    private fun checkpointLocked(state: PlaybackUiState) {
+        val store = checkpoints ?: return
+        val segment = segments.getOrNull(state.currentSegmentIndex) ?: return
+        val place = SpeechPlace(segment.blockIndex, segment.startOffset + state.currentCharOffset)
+        if (place != lastCheckpoint) {
+            store.save(place)
+            lastCheckpoint = place
+        }
+    }
 
     private fun setUiStateLocked(transform: (PlaybackUiState) -> PlaybackUiState) {
-        _uiState.value = withCurrentPlaybackVisualStateLocked(transform(_uiState.value))
+        val previous = _uiState.value
+        val next = withCurrentPlaybackVisualStateLocked(transform(previous))
+        _uiState.value = next
+        if (next.currentDocumentId == previous.currentDocumentId &&
+            (next.currentSegmentIndex != previous.currentSegmentIndex ||
+                next.manualNavigationVersion != previous.manualNavigationVersion || previous.isSpeaking && !next.isSpeaking)) {
+            checkpointLocked(next)
+        }
     }
 
     private fun withCurrentPlaybackVisualStateLocked(state: PlaybackUiState): PlaybackUiState {
@@ -79,28 +108,38 @@ object ReaderPlaybackStore {
         }
     }
 
-    fun loadDocument(document: ReaderDocument) {
+    fun loadDocument(document: ReaderDocument, repository: ReaderStorageRepository? = null) {
         // A headline-only capture still has something to read: the panel title.
         val first = document.opening.firstBodyIndex.coerceAtMost(document.displayBlocks.lastIndex.coerceAtLeast(0))
         loadDocument(document.sourceLabel, document.opening.headline ?: document.title,
-            document.displayBlocks.subList(first, document.displayBlocks.size), first)
+            document.displayBlocks.subList(first, document.displayBlocks.size), first, repository?.speechCheckpoints(document.sourceLabel))
     }
 
-    fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>, firstBlockIndex: Int = 0) {
+    internal fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>, firstBlockIndex: Int = 0,
+                             positions: SpeechCheckpoints? = null) {
         synchronized(lock) {
             if (_uiState.value.currentDocumentId == documentId && segments.isNotEmpty()) {
                 return
             }
 
-            segments = buildSpeechSegments(blocks, firstBlockIndex)
-            rebuildSegmentCaches()
+            checkpointLocked(_uiState.value)
+            checkpoints = positions
+            rebuildSpeechSegments(blocks, firstBlockIndex)
+            val saved = positions?.read()
+            val index = saved?.let { indexForBlockAndOffset(it.blockIndex, it.charOffset) } ?: 0
+            val segment = segments.getOrNull(index)
+            val offset = if (saved != null && segment != null && saved.blockIndex == segment.blockIndex &&
+                saved.charOffset in segment.startOffset until segment.endOffset)
+                (saved.charOffset - segment.startOffset).coerceIn(0, (segment.text.length - 1).coerceAtLeast(0)) else 0
+            // Merely opening an article should not create a listening checkpoint.
+            lastCheckpoint = segment?.let { SpeechPlace(it.blockIndex, it.startOffset + offset) }
             setUiStateLocked {
                 it.copy(
                     currentDocumentId = documentId,
                     currentTitle = title,
-                    currentSegmentIndex = 0,
-                    currentCharOffset = 0,
-                    currentCharEnd = 0,
+                    currentSegmentIndex = index,
+                    currentCharOffset = offset,
+                    currentCharEnd = offset,
                     manualNavigationVersion = 0L,
                     hasSegments = segments.isNotEmpty(),
                     isSpeaking = false,
@@ -115,10 +154,31 @@ object ReaderPlaybackStore {
             if (segments.isNotEmpty()) {
                 return
             }
-            segments = buildSpeechSegments(blocks)
-            rebuildSegmentCaches()
+            rebuildSpeechSegments(blocks, 0)
             setUiStateLocked { it.copy(hasSegments = segments.isNotEmpty()) }
         }
+    }
+
+    private fun rebuildSpeechSegments(blocks: List<ReaderBlock>, firstBlock: Int) {
+        sourceBlocks = blocks
+        sourceFirstBlock = firstBlock
+        segmentRulesRevision = UserPronunciationRules.revision
+        segments = buildSpeechSegments(blocks, firstBlock)
+        rebuildSegmentCaches()
+    }
+
+    // Replan at a queue flush, never under a queued engine callback. Re-anchor
+    // by document position because edits can merge or split earlier sentences.
+    internal fun refreshPronunciationBoundaries() = synchronized(lock) {
+        if (segmentRulesRevision == UserPronunciationRules.revision) return@synchronized
+        val state = _uiState.value
+        val previous = segments.getOrNull(state.currentSegmentIndex) ?: return@synchronized
+        val position = previous.startOffset + state.currentCharOffset
+        rebuildSpeechSegments(sourceBlocks, sourceFirstBlock)
+        val index = indexForBlockAndOffset(previous.blockIndex, position)
+        val segment = segments.getOrNull(index) ?: return@synchronized
+        val offset = (position - segment.startOffset).coerceIn(0, segment.text.length)
+        setUiStateLocked { it.copy(currentSegmentIndex = index, currentCharOffset = offset, currentCharEnd = offset) }
     }
 
     fun clearStatus() {
@@ -130,7 +190,7 @@ object ReaderPlaybackStore {
     }
 
     fun setSpeaking(speaking: Boolean) {
-        _uiState.update { it.copy(isSpeaking = speaking) }
+        synchronized(lock) { setUiStateLocked { it.copy(isSpeaking = speaking) } }
     }
 
     fun setPlaying(playing: Boolean) {
@@ -566,7 +626,7 @@ private fun splitParagraphForSpeech(
 
     // The protected copy has the same length as `normalized`, so match ranges map
     // directly back onto the original text.
-    val protectedNormalized = protectSentenceBoundariesInAbbreviations(normalized)
+    val protectedNormalized = speechBoundaryMask(normalized)
     val sentenceRanges = mutableListOf<IntRange>()
     var sentenceStart = 0
     SPEECH_SENTENCE_END_REGEX.findAll(protectedNormalized).forEach { match ->
@@ -605,7 +665,8 @@ private fun splitParagraphForSpeech(
 
     return sentences.flatMap { sentence ->
         if (sentence.text.length > maxChunkLength) {
-            splitOversizedSentence(sentence, maxChunkLength)
+            splitSpeechSliceByLength(sentence,
+                protectedNormalized.substring(sentence.startOffset, sentence.endOffset), maxChunkLength)
         } else {
             listOf(sentence)
         }
@@ -620,63 +681,10 @@ private fun splitParagraphForSpeech(
     }
 }
 
-private fun splitOversizedSentence(
-    sentence: SpeechSlice,
-    maxChunkLength: Int
-): List<SpeechSlice> {
-    val clausePattern = Regex("[^,;:]+[,;:]?")
-    val clauses = clausePattern.findAll(sentence.text)
-        .mapNotNull { match ->
-            val clauseText = match.value.trim()
-            if (clauseText.isBlank()) {
-                null
-            } else {
-                val leadingTrim = match.value.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
-                val trailingTrimmedLength = match.value.trimEnd().length
-                SpeechSlice(
-                    text = clauseText,
-                    startOffset = sentence.startOffset + match.range.first + leadingTrim,
-                    endOffset = sentence.startOffset + match.range.first + trailingTrimmedLength
-                )
-            }
-        }
-        .toList()
-
-    if (clauses.size <= 1) {
-        return splitSpeechSliceByLength(sentence, maxChunkLength)
-    }
-
-    // Re-pack clauses greedily up to the length limit: emitting every comma
-    // clause on its own made "1,234" and "10:30" into separate utterances and
-    // put a pause after each short clause.
-    val packed = mutableListOf<SpeechSlice>()
-    clauses.forEach { clause ->
-        val previous = packed.lastOrNull()
-        if (previous != null && clause.endOffset - previous.startOffset <= maxChunkLength) {
-            packed[packed.lastIndex] = SpeechSlice(
-                text = sentence.text.substring(
-                    previous.startOffset - sentence.startOffset,
-                    clause.endOffset - sentence.startOffset
-                ),
-                startOffset = previous.startOffset,
-                endOffset = clause.endOffset
-            )
-        } else {
-            packed += clause
-        }
-    }
-
-    return packed.flatMap { clause ->
-        if (clause.text.length > maxChunkLength) {
-            splitSpeechSliceByLength(clause, maxChunkLength)
-        } else {
-            listOf(clause)
-        }
-    }.ifEmpty { listOf(sentence) }
-}
 
 private fun splitSpeechSliceByLength(
     slice: SpeechSlice,
+    boundaryMask: String,
     maxChunkLength: Int
 ): List<SpeechSlice> {
     if (slice.text.length <= maxChunkLength) {
@@ -694,7 +702,7 @@ private fun splitSpeechSliceByLength(
         }
 
         val hardEnd = (index + maxChunkLength).coerceAtMost(slice.text.length)
-        val end = preferredSpeechChunkEnd(slice.text, index, hardEnd, maxChunkLength)
+        val end = preferredSpeechChunkEnd(boundaryMask, index, hardEnd, maxChunkLength)
         val rawChunk = slice.text.substring(index, end)
         val trimmedChunk = rawChunk.trimEnd()
         if (trimmedChunk.isNotBlank()) {
@@ -720,17 +728,15 @@ private fun preferredSpeechChunkEnd(
         return hardEnd
     }
 
-    val earliestBreak = (start + maxChunkLength * 3 / 5).coerceAtMost(hardEnd)
-    for (index in hardEnd - 1 downTo earliestBreak) {
-        val char = text[index]
-        if (char.isWhitespace()) {
-            return index
-        }
-        if (char == ',' || char == ';' || char == ':') {
-            return index + 1
-        }
+    // Prefer a late clause boundary, then any unprotected word boundary. A
+    // saved phrase shorter than the limit can thus move intact to the next chunk.
+    val earliestClause = start + maxChunkLength * 3 / 5
+    for (index in hardEnd - 1 downTo earliestClause) {
+        if (text[index] in ",;:" && text[index + 1].isWhitespace()) return index + 1
     }
-
+    for (index in hardEnd downTo start + 1) {
+        if (text[index].isWhitespace()) return index
+    }
     return hardEnd
 }
 

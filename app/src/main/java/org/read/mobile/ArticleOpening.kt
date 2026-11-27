@@ -39,16 +39,20 @@ private fun headlineKey(text: String) = text.trim().replace(headlineWhitespace, 
 internal fun resolveReaderOpening(title: String, blocks: List<ReaderBlock>, kind: DocumentKind, source: String): ReaderOpening {
     fun usable(text: String) = text.isNotBlank() && !text.equals("Captured text", true) && !looksLikeUrlTitle(text)
     val web = kind == DocumentKind.WEB
-    var headline = title.trim().takeIf(::usable)?.takeUnless { web && (isMarketQuoteRibbon(it) || isOpeningMenu(it)) }
-    var key = headline?.let(::headlineKey)
     val slug = if (web) storySlug(source) else null
+    val confirmed = headlineIndexAfterTopicRail(blocks, slug) { it.text }?.takeIf {
+        blocks[it].type == ReaderBlockType.Heading || blocks[it].type == ReaderBlockType.Paragraph
+    }
+    var headline = confirmed?.let { blocks[it].text.trim() } ?: title.trim().takeIf(::usable)
+        ?.takeUnless { web && (isMarketQuoteRibbon(it) || isOpeningMenu(it)) }
+    var key = headline?.let(::headlineKey)
     val masthead = key?.let { tab -> publisherSeparators.firstNotNullOfOrNull { sep ->
         tab.substringAfterLast(sep, "").takeIf { it.isNotBlank() }
     } }
     var firstBody = 0
     // Only commit the prefix when we actually find the headline. A short
     // opener, epigraph or later section heading is not a reason to cut prose.
-    for (i in 0 until minOf(16, blocks.size)) {
+    for (i in (confirmed ?: 0) until minOf(16, blocks.size)) {
         val block = blocks[i]
         val text = block.text.trim()
         if (text.length > OPENING_CHAR_LIMIT) break
@@ -91,6 +95,18 @@ private val slugSeparator = Regex("""[^\p{L}\p{N}]+""")
 private val trailingStoryId = Regex("""-[0-9a-f]{8,}$""")
 private val linkRail = Regex("""(?:[\p{Lu}\d][\p{L}\d'-]*|\|)(?: (?:[\p{Lu}\d][\p{L}\d'-]*|\||of|the|and|to|in)){5,}""")
 
+private val trailingMenuAction = Regex("""\b(?:newsletter\s+sign[ -]?up|sign[ -]?up|sign in|log in|subscribe)$""", RegexOption.IGNORE_CASE)
+private val adjacentLabels = Regex("""(?:\b\p{Lu}[\p{L}\p{N}'-]*\s+){4}\p{Lu}[\p{L}\p{N}'-]*\b""")
+
+private fun isOpeningTopicRail(text: String): Boolean {
+    if (text.length !in 2..512) return false
+    if (linkRail.matches(text)) return true
+    // A flattened menu can mix a lowercase tagline with a run of link labels.
+    // Neither a signup mention nor capitalization alone makes prose disposable.
+    val action = trailingMenuAction.find(text) ?: return false
+    return text.none { it in ".!?;" } && adjacentLabels.containsMatchIn(text.subSequence(0, action.range.first))
+}
+
 private fun storySlug(url: String): String? = runCatching { java.net.URI(url).path }.getOrNull()
     ?.trimEnd('/')?.substringAfterLast('/')?.lowercase()?.replace(trailingStoryId, "")
     ?.takeIf { it.isNotEmpty() }
@@ -98,15 +114,19 @@ private fun storySlug(url: String): String? = runCatching { java.net.URI(url).pa
 private fun matchesStorySlug(text: String, slug: String?): Boolean =
     slug != null && slugSeparator.replace(text.lowercase(), "-").trim('-') == slug
 
-internal fun trimTopicRailBeforeUrlHeadline(blocks: List<String>, url: String?): List<String> {
-    if (blocks.size < 2 || url == null || !linkRail.matches(blocks.first())) return blocks
-    val slug = storySlug(url) ?: return blocks
-    for (i in 1 until minOf(6, blocks.size)) {
-        val text = blocks[i]
-        if (matchesStorySlug(text, slug)) return blocks.subList(i, blocks.size)
-        if (!linkRail.matches(text)) break
+private inline fun <T> headlineIndexAfterTopicRail(blocks: List<T>, slug: String?, textOf: (T) -> String): Int? {
+    if (slug == null || blocks.size < 2) return null
+    for (i in 0 until minOf(6, blocks.size)) {
+        val text = textOf(blocks[i]).trim()
+        if (i > 0 && text.length <= 512 && matchesStorySlug(text, slug)) return i
+        if (!isOpeningTopicRail(text) && !(text.length <= 512 && (isOpeningMenu(text) || isMarketQuoteRibbon(text)))) break
     }
-    return blocks
+    return null
+}
+
+internal fun trimTopicRailBeforeUrlHeadline(blocks: List<String>, url: String?): List<String> {
+    val index = headlineIndexAfterTopicRail(blocks, url?.let(::storySlug)) { it } ?: return blocks
+    return blocks.subList(index, blocks.size)
 }
 
 // Some browsers expose only the instrument labels, not the figures. Use an

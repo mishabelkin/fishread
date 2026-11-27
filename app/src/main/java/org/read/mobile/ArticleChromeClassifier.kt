@@ -234,6 +234,16 @@ internal fun <T> hasSubstantialArticleBodyAhead(
     return false
 }
 
+private val embedCopyNotice = Regex(
+    """(?:you\s+may\s+also\s+like\s*[:|\u2022-]?\s+)?embed\s+code\s+copied(?:\s+to\s+(?:the\s+)?clipboard)?[.!]?""",
+    RegexOption.IGNORE_CASE
+)
+
+// The accessibility tree can join the recommendation label to the player's
+// status announcement. Match the whole block, never a quote inside prose.
+internal fun isEmbedCopyNotice(text: String): Boolean =
+    text.length <= 96 && text.contains("copied", ignoreCase = true) && embedCopyNotice.matches(text.trim())
+
 internal fun classifyArticleChromeBlock(
     text: String,
     blockType: ReaderBlockType = ReaderBlockType.Paragraph,
@@ -328,6 +338,8 @@ private fun articleChromeInlineSkipReason(
 ): String? {
     val lower = normalized.lowercase(Locale.US)
     val padded = " $lower "
+
+    if (isEmbedCopyNotice(normalized)) return "embed-copy-status"
 
     if (looksLikeSubstackProfileOrRecommendationChrome(normalized)) {
         return "substack-profile-or-recommendation"

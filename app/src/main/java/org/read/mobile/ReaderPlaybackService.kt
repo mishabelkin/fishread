@@ -865,6 +865,7 @@ class ReaderPlaybackService : MediaSessionService() {
         }
 
         cancelDelayedNotReadyStatus()
+        ReaderPlaybackStore.refreshPronunciationBoundaries()
         val segment = ReaderPlaybackStore.currentSegment()
         if (segment == null) {
             ReaderPlaybackStore.setStatus(getString(R.string.message_nothing_readable_to_play))
@@ -884,11 +885,12 @@ class ReaderPlaybackService : MediaSessionService() {
 
         val segmentIndex = ReaderPlaybackStore.uiState.value.currentSegmentIndex
         val utteranceId = nextUtteranceId(segmentIndex)
-        val playbackPlan = buildSpeechPlaybackPlan(playbackText)
+        val baseOffset = ReaderPlaybackStore.uiState.value.currentCharOffset
+        val playbackPlan = buildSpeechPlaybackPlan(segment.text, baseOffset)
         clearPendingRangeUpdate()
         speechQueue.clear()
         currentUtteranceId = utteranceId
-        currentUtteranceBaseOffset = ReaderPlaybackStore.uiState.value.currentCharOffset
+        currentUtteranceBaseOffset = baseOffset
         currentUtterancePlaybackPlan = playbackPlan
         canceledUtteranceId = null
         scheduleSpeechStartWatchdog(utteranceId)
@@ -975,7 +977,7 @@ class ReaderPlaybackService : MediaSessionService() {
             Log.i(TAG, "Continuing with next To read item ${next.sourceLabel}")
             // Segment building is linear in the document; keep it off the main thread.
             withContext(Dispatchers.Default) {
-                ReaderPlaybackStore.loadDocument(next)
+                ReaderPlaybackStore.loadDocument(next, ReaderStorageRepository(application))
             }
             if (player?.isPlaying != true) {
                 return@launch

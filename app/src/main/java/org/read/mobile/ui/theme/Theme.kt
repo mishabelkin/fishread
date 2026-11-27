@@ -14,13 +14,13 @@ private val LightColors = lightColorScheme(
     onPrimaryContainer = Cream,
     secondaryContainer = SlateBlue,
     onSecondaryContainer = SlateInk,
-    tertiaryContainer = Sand,
+    tertiaryContainer = SilverMist,
     onTertiaryContainer = Walnut,
-    surface = Cream,
+    surface = Porcelain,
     onSurface = Walnut,
     surfaceVariant = MistBlue,
     onSurfaceVariant = SlateInk,
-    background = Paper,
+    background = Pearl,
     onBackground = Walnut,
     outline = Color(0xFFB7C2CC)
 )

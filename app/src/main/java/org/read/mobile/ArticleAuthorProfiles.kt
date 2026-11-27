@@ -19,6 +19,8 @@ internal fun removeAuthorProfileCards(document: Document) {
 
 private const val NAME_PART = """(?:\p{Lu}[\p{L}\p{M}'\u2019.-]*|de|van|von|der|da)"""
 private const val NAME = """\p{Lu}[\p{L}\p{M}'\u2019.-]*(?:\s+$NAME_PART){1,5}"""
+private val delimitedByline = Regex("""$NAME(?:\s*[,;]\s*(?:and\s+)?$NAME)+""")
+internal fun isDelimitedAuthorByline(text: String): Boolean = delimitedByline.matches(text)
 private val beforeUpdate = Regex("""^,?\s*(?i:(?:author )?page for)\s+$NAME\s+Updated\b\s*""")
 private val onlyProfile = Regex("""^(?:,\s*(?i:(?:author )?page for)|(?i:author page for))\s+$NAME,?$""")
 private val repeatedName = Regex("""\bAuthor page for\s+($NAME)\s+\1(?=\s|[,;]|$)""")
