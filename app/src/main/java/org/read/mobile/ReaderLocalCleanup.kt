@@ -1061,7 +1061,7 @@ internal class ReaderDocumentCleanupPipeline(
                 val finalText = if (normalized == CLEANUP_DROP_PARAGRAPH) "" else normalized
                 chunkCleanedChars += finalText.length
                 if (finalText != originalText) {
-                    cleanedBlocks[blockIndex] = cleanedBlocks[blockIndex].copy(text = finalText)
+                    cleanedBlocks[blockIndex] = cleanedBlocks[blockIndex].let { it.withText(it.type, finalText) }
                     changed = true
                     chunkChanged = true
                     chunkChangedParagraphs += 1

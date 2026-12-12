@@ -430,9 +430,11 @@ internal fun cleanupExtractedWebBlocksForHeuristics(
         metadataTexts = metadataTexts,
         sourceLabel = sourceLabel,
         asReaderBlock = { it },
-        mergeIntoPrevious = { previous, mergedText, _ -> previous.copy(text = mergedText) },
-        replacePrevious = { previous, text, _ -> previous.copy(text = text) },
-        rebuild = { _, type, text -> ReaderBlock(type = type, text = text) }
+        mergeIntoPrevious = { previous, merged, incoming ->
+            ReaderBlock(previous.type, merged, resolveReaderLinks(merged, previous.linkEvidence() + incoming.linkEvidence()))
+        },
+        replacePrevious = { previous, text, incoming -> incoming.withText(previous.type, text) },
+        rebuild = { incoming, type, text -> incoming.withText(type, text) }
     )
 }
 
@@ -474,7 +476,10 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
         val block = asReaderBlock(it)
         block.type == ReaderBlockType.Heading && titleText.equals(block.text, ignoreCase = true)
     }
-    val articleBlocks = trimPublicationOpening(anchored, { asReaderBlock(it).text }) { block, text ->
+    val article = removeArticleWidgets(anchored, { asReaderBlock(it).text }) { block, text ->
+        rebuild(block, asReaderBlock(block).type, text)
+    }
+    val articleBlocks = trimPublicationOpening(article, { asReaderBlock(it).text }) { block, text ->
         rebuild(block, asReaderBlock(block).type, text)
     }
     for ((blockIndex, block) in articleBlocks.withIndex()) {
@@ -790,11 +795,7 @@ private fun looksLikeWebFooterTrimBodyText(text: String): Boolean {
 }
 
 private fun dedupeWebDebugLinks(links: List<WebExtractionDebugLink>): List<WebExtractionDebugLink> {
-    val seen = linkedSetOf<String>()
-    return links.filter { link ->
-        val key = "${link.label}\u0000${link.href}"
-        seen.add(key)
-    }
+    return links.distinct()
 }
 
 private fun mergeWebDebugLinks(
@@ -813,7 +814,7 @@ private fun cleanupExtractedWebDebugBlocksForHeuristics(
         titleText = titleText,
         metadataTexts = metadataTexts,
         sourceLabel = sourceLabel,
-        asReaderBlock = { it.toReaderBlock() },
+        asReaderBlock = { it.textOnly() },
         mergeIntoPrevious = { previous, mergedText, incoming ->
             previous.copy(
                 text = mergedText,
@@ -843,30 +844,57 @@ private fun sanitizeWebExtractionElement(element: Element): Element {
         .drop(1)
         .asReversed()
         .forEach { descendant ->
-            if (shouldRemoveInlineWebUiElement(descendant)) {
+            if (shouldRemoveInlineWebUiElement(descendant) ||
+                (descendant.childrenSize() == 0 && isWindowHint(descendant.ownText()))) {
                 descendant.remove()
             }
         }
+    cleaned.select("a[href]").forEach { anchor ->
+        val nodes = anchor.getAllElements().flatMap { it.textNodes() }
+        nodes.forEach { node ->
+            val original = node.wholeText
+            val clean = withoutWindowHint(original, linkLabel = node === nodes.lastOrNull())
+            if (clean != original) node.text(clean)
+        }
+    }
     return cleaned
 }
 
 private fun extractWebDebugLinks(element: Element): List<WebExtractionDebugLink> {
-    return element.select("a[href]")
-        .mapNotNull { anchor ->
-            val label = normalizeWebBlockTextForHeuristics(anchor.text())
-            val href = anchor.absUrl("href").ifBlank { anchor.attr("href").trim() }
-            if (label.isBlank() || href.isBlank()) {
-                null
-            } else {
-                WebExtractionDebugLink(label = label, href = href)
-            }
-        }
-        .let(::dedupeWebDebugLinks)
+    if (element.selectFirst("a[href]") == null) return emptyList()
+    val source = sanitizeWebExtractionElement(element)
+    val anchors = source.select("a[href]")
+    val plain = source.text()
+    var marker = "\uE000"
+    while (marker in plain) marker += "\uE000"
+    val links = anchors.map { anchor ->
+        val label = normalizeWebBlockTextForHeuristics(anchor.text())
+        val url = anchor.absUrl("href").ifBlank { anchor.attr("href").trim() }
+        anchor.before(org.jsoup.nodes.TextNode(marker))
+        anchor.after(org.jsoup.nodes.TextNode(marker))
+        WebExtractionDebugLink(label, url)
+    }
+    // Identify the occurrence even when other anchors or ordinary words have the same label.
+    val parts = source.text().split(marker)
+    if (parts.size != 2 * links.size + 1) return emptyList()
+    val unmarked = parts.joinToString("")
+    var cursor = parts[0].length
+    return links.mapIndexed { i, link ->
+        val segment = parts[2*i+1]
+        val left = cursor + segment.takeWhile(Char::isWhitespace).length
+        val right = cursor + segment.trimEnd().length
+        cursor += segment.length + parts[2*i+2].length
+        link.copy(before = unmarked.substring(maxOf(0, left-48), left),
+            after = unmarked.substring(right, minOf(unmarked.length, right+48)))
+    }.filter { it.label.isNotBlank() && it.href.isNotBlank() }
 }
 
 private fun debugBlocksFromReaderBlocks(blocks: List<ReaderBlock>): List<WebExtractionDebugBlock> {
     return blocks.map { block ->
-        WebExtractionDebugBlock(type = block.type, text = block.text)
+        WebExtractionDebugBlock(block.type, block.text, block.links.map { link ->
+            val e = evidenceAt(block.text, link.start, link.end, link.url)
+            WebExtractionDebugLink(e.label, e.url, e.before, e.after)
+        })
     }
 }
 
@@ -1901,7 +1929,9 @@ internal data class WebExtractionDebugCandidateSummary(
 
 internal data class WebExtractionDebugLink(
     val label: String,
-    val href: String
+    val href: String,
+    val before: String = "",
+    val after: String = ""
 )
 
 internal data class WebExtractionDebugBlock(
@@ -1909,7 +1939,10 @@ internal data class WebExtractionDebugBlock(
     val text: String,
     val links: List<WebExtractionDebugLink> = emptyList()
 ) {
-    fun toReaderBlock(): ReaderBlock = ReaderBlock(type = type, text = text)
+    fun textOnly() = ReaderBlock(type, text)
+    fun toReaderBlock(): ReaderBlock = ReaderBlock(type, text, resolveReaderLinks(text, links.map {
+        LinkEvidence(it.label, it.href, it.before, it.after)
+    }))
 }
 
 internal data class WebExtractionDebugStrategy(
@@ -2035,7 +2068,8 @@ class ReaderDocumentLoader(
     fun loadFromPlainText(
         text: String,
         title: String? = null,
-        sourceLabel: String? = null
+        sourceLabel: String? = null,
+        links: List<ReaderLink> = emptyList()
     ): ReaderDocument {
         val parsed = parseCapturedTextReaderContent(
             rawText = text,
@@ -2056,7 +2090,7 @@ class ReaderDocumentLoader(
             headingCount = parsed.blocks.count { it.type == ReaderBlockType.Heading },
             metadataBlocks = parsed.metadataBlocks,
             footnoteBlocks = emptyList(),
-            blocks = parsed.blocks
+            blocks = capturedBlocksWithLinks(text, parsed.blocks, links)
         )
     }
 
@@ -2614,6 +2648,7 @@ class ReaderDocumentLoader(
     ): WebExtractionDebugReport {
         val parsed = Jsoup.parse(html, sourceLabel)
         removeAuthorProfileCards(parsed)
+        removeMarkedArticleWidgets(parsed)
 
         val socialTitle = parsed.selectFirst("meta[property=og:title]")?.attr("content")
             ?.takeIf { it.isNotBlank() }
@@ -2642,7 +2677,7 @@ class ReaderDocumentLoader(
             }
             strategies += WebExtractionDebugStrategy(
                 name = name,
-                score = scoreWebBlockSet(blocks.map(WebExtractionDebugBlock::toReaderBlock)),
+                score = scoreWebBlockSet(blocks.map(WebExtractionDebugBlock::textOnly)),
                 blockCount = blocks.size,
                 totalChars = blocks.sumOf { it.text.length },
                 blocks = blocks
@@ -2710,7 +2745,7 @@ class ReaderDocumentLoader(
                 titleText = titleText,
                 metadataTexts = metadataTexts,
                 sourceLabel = sourceLabel
-            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
+            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::textOnly)) }?.let {
                 addStrategy("title_anchored", it)
                 add("title_anchored" to it)
             }
@@ -2719,23 +2754,23 @@ class ReaderDocumentLoader(
                 titleText = titleText,
                 metadataTexts = metadataTexts,
                 sourceLabel = sourceLabel
-            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
+            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::textOnly)) }?.let {
                 addStrategy("json_ld", it)
                 add("json_ld" to it)
             }
             cleanupExtractedWebDebugBlocksForHeuristics(
-                blocks = extractEmbeddedWebBodyDebugBlocks(html),
+                blocks = extractEmbeddedWebBodyDebugBlocks(html, sourceLabel),
                 titleText = titleText,
                 metadataTexts = metadataTexts,
                 sourceLabel = sourceLabel
-            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::toReaderBlock)) }?.let {
+            ).takeIf { isStrongWebFallback(it.map(WebExtractionDebugBlock::textOnly)) }?.let {
                 addStrategy("embedded_body", it)
                 add("embedded_body" to it)
             }
         }
 
         val bestFallbackCandidate = fallbackCandidates
-            .maxByOrNull { scoreWebBlockSet(it.second.map(WebExtractionDebugBlock::toReaderBlock)) }
+            .maxByOrNull { scoreWebBlockSet(it.second.map(WebExtractionDebugBlock::textOnly)) }
         var chosenStrategy = bestFallbackCandidate?.first
             ?: if (cleanedContainerCandidates.firstOrNull()?.isNotEmpty() == true) "candidate_1" else "empty"
         var resolvedBlocks = bestFallbackCandidate?.second?.toMutableList()
@@ -2749,7 +2784,7 @@ class ReaderDocumentLoader(
         if (
             fallbackSource != null &&
             shouldUseSentenceFallbackForWebExtraction(
-                blocks = resolvedBlocks.map(WebExtractionDebugBlock::toReaderBlock),
+                blocks = resolvedBlocks.map(WebExtractionDebugBlock::textOnly),
                 fallbackSourceText = fallbackSource.text()
             )
         ) {
@@ -2872,21 +2907,21 @@ class ReaderDocumentLoader(
             .filter { container -> container.parents().none { it in substackContainers } }
             .map(::extractSubstackDomDebugBlocks)
             .filter { it.isNotEmpty() }
-            .maxByOrNull { scoreWebBlockSet(it.map(WebExtractionDebugBlock::toReaderBlock)) }
+            .maxByOrNull { scoreWebBlockSet(it.map(WebExtractionDebugBlock::textOnly)) }
             .orEmpty()
 
         if (isUsableSubstackBlockSet(domBlocks)) {
             return domBlocks
         }
 
-        val embeddedBlocks = extractEmbeddedWebBodyDebugBlocks(html)
+        val embeddedBlocks = extractEmbeddedWebBodyDebugBlocks(html, parsed.baseUri())
         if (isUsableSubstackBlockSet(embeddedBlocks)) {
             return embeddedBlocks
         }
 
         return listOf(domBlocks, embeddedBlocks)
             .filter { it.isNotEmpty() }
-            .maxByOrNull { scoreWebBlockSet(it.map(WebExtractionDebugBlock::toReaderBlock)) }
+            .maxByOrNull { scoreWebBlockSet(it.map(WebExtractionDebugBlock::textOnly)) }
             .orEmpty()
     }
 
@@ -3013,13 +3048,9 @@ class ReaderDocumentLoader(
         return blocks
     }
 
-    private fun extractEmbeddedWebBodyBlocks(html: String): List<ReaderBlock> {
-        return extractEmbeddedWebBodyDebugBlocks(html).map { it.toReaderBlock() }
-    }
-
-    private fun extractEmbeddedWebBodyDebugBlocks(html: String): List<WebExtractionDebugBlock> {
+    private fun extractEmbeddedWebBodyDebugBlocks(html: String, baseUrl: String): List<WebExtractionDebugBlock> {
         val bodyHtml = decodeEmbeddedBodyHtml(html) ?: return emptyList()
-        val parsedBody = Jsoup.parseBodyFragment(bodyHtml)
+        val parsedBody = Jsoup.parseBodyFragment(bodyHtml, baseUrl)
         val container = parsedBody.selectFirst("body") ?: return emptyList()
         val directBlocks = extractSubstackDomDebugBlocks(container)
         if (directBlocks.isNotEmpty()) {
@@ -3714,6 +3745,8 @@ class ReaderDocumentLoader(
         if (text.isBlank()) {
             return false
         }
+        // Retain this short marker until its matching disclosure can be seen.
+        if (isSummaryWidgetLabel(text)) return true
 
         val normalizedTag = tagName.lowercase(Locale.US)
         if (element != null && looksLikeWebUiElementMarker(element)) {
@@ -3728,7 +3761,8 @@ class ReaderDocumentLoader(
         // only applies to unpunctuated label-like text. Junk that does end in
         // punctuation is still handled by the chrome classifier later.
         val singleWordSentence = wordCount == 1 && isSingleWordArticleSentence(text)
-        if (text.length < 45 && wordCount < 8 && !singleWordSentence && !(wordCount >= 2 && endsLikeWebSentence(text))) {
+        if (text.length < 45 && wordCount < 8 && !singleWordSentence && !(wordCount >= 2 && endsLikeWebSentence(text)) &&
+            !isLinkedEditorialFragment(element, text)) {
             return false
         }
 
@@ -3763,6 +3797,16 @@ class ReaderDocumentLoader(
         return true
     }
 
+    // A short source line introducing a quote is not a navigation label.
+    // Bypass only the length floor, not the widget / caption / footer checks.
+    private fun isLinkedEditorialFragment(element: Element?, text: String): Boolean {
+        if (element == null || element.tagName() !in setOf("p", "li", "blockquote")) return false
+        val label = element.selectFirst("a[href]")?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        if (!text.contains(label)) return false
+        return text.endsWith(':') || element.closest("blockquote") != null ||
+            element.nextElementSibling()?.tagName() == "blockquote"
+    }
+
     private fun shouldUseSentenceFallbackForWebExtraction(
         blocks: List<ReaderBlock>,
         fallbackSourceText: String
@@ -3793,7 +3837,10 @@ class ReaderDocumentLoader(
         metadataTexts: List<String>,
         sourceLabel: String?
     ): List<ReaderBlock> {
-        val fallbackParagraphs = source.text()
+        val clean = sanitizeWebExtractionElement(source)
+        val prose = normalizeWebBlockText(clean.text())
+        val evidence = extractWebDebugLinks(clean).map { LinkEvidence(it.label, it.href, it.before, it.after) }
+        val fallbackParagraphs = prose
             .split(Regex("(?<=[.!?])\\s+"))
             .map(::normalizeWebBlockText)
             .filter { isUsableWebBlockText(it, "p") }
@@ -3801,7 +3848,7 @@ class ReaderDocumentLoader(
             .map { ReaderBlock(ReaderBlockType.Paragraph, it) }
 
         return cleanupExtractedWebBlocksForHeuristics(
-            blocks = fallbackParagraphs,
+            blocks = capturedBlocksWithLinks(prose, fallbackParagraphs, resolveReaderLinks(prose, evidence)),
             titleText = titleText,
             metadataTexts = metadataTexts,
             sourceLabel = sourceLabel
@@ -4017,6 +4064,8 @@ private fun looksLikeCapturedTextTitle(text: String): Boolean {
     return normalized.any { it.isUpperCase() }
 }
 
+private val CAPTURED_LAB_WORD = Regex("""\blabs?\b""")
+
 private fun looksLikeCapturedTextMetadata(text: String): Boolean {
     val normalized = text.trim()
     if (normalized.length !in 3..220) {
@@ -4029,11 +4078,11 @@ private fun looksLikeCapturedTextMetadata(text: String): Boolean {
     }
 
     val metadataMarkers = listOf(
-        "@", "university", "department", "institute", "college", "laboratory", "lab",
+        "@", "university", "department", "institute", "college", "laboratory",
         "school", "correspondence", "affiliation", "author", "authors", "by "
     )
 
-    if (metadataMarkers.any { lower.contains(it) }) {
+    if (metadataMarkers.any { lower.contains(it) } || CAPTURED_LAB_WORD.containsMatchIn(lower)) {
         return true
     }
 

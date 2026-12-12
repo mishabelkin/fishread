@@ -20,7 +20,7 @@ internal fun rememberArticleListState(
     save: (String, ReadingProgress) -> Unit
 ): LazyListState {
     val source = document.sourceLabel
-    val session = remember(source, document.opening.firstBodyIndex, document.bodyBlocks.size) {
+    val session = remember(source, document.revision) {
         ArticleViewport(document, read(source)) { save(source, it) }
     }
     val state = session.state

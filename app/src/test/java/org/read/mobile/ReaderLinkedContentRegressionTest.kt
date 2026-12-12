@@ -18,6 +18,37 @@ class ReaderLinkedContentRegressionTest {
     private val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
 
     @Test
+    fun linkedIntroductionsAndQuotedAttributionsSurviveInReadingOrder() {
+        val first = "The observers compared two estimates using independent measurements taken at several different locations."
+        val last = "The final measurements agreed with the initial report and the observers published the data for others to examine."
+        for (wrapper in listOf("class='story-body'", "class='body markup'")) {
+            val text = extract("""
+                <article><div $wrapper><p>$first</p>
+                <p><a href='/example'>A counterexample</a><span>:</span></p>
+                <blockquote><p><a href='/researcher'>River Chen</a><span>: Preliminary observations</span></p></blockquote>
+                <p>Here are <a href='/tables'>some</a> <a href='/charts'>of the</a> <a href='/maps'>maps</a>.</p>
+                <aside><a href='/newsletter'>Subscribe now</a></aside>
+                <p>$last</p></div></article>
+            """.trimIndent())
+            assertEquals(listOf(first, "A counterexample:", "River Chen: Preliminary observations",
+                "Here are some of the maps.", last).joinToString(" "), text.lines().joinToString(" "))
+        }
+    }
+
+    @Test
+    @Config(sdk = [28])
+    fun fishPreservesLowercaseLinkedClausesBeforePunctuation() {
+        val root = accessibilityNode("")
+        val phrase = "about half of the survey participants said"
+        val rest = ", when asked to choose, that they preferred to keep the existing timetable for the next three years."
+        for ((text, clickable) in listOf("Only" to false, phrase to true, rest to false, "Share" to true)) {
+            shadowOf(root).addChild(accessibilityNode(text, clickable))
+        }
+        val captured = ReadAccessibilityService().extractCapturedBlocks(root, visibleOnly = false, preserveSourceOrder = true)
+        assertEquals(listOf("Only $phrase$rest"), trimBrowserFallbackBlocks(captured))
+    }
+
+    @Test
     fun ordinaryArticleKeepsShortAnswersAndProseAroundSocialControls() {
         assertArticleKeepsShortAnswersAndProse("<article>", "</article>")
     }

@@ -287,10 +287,12 @@ internal fun stripInlineArticleChromeFragments(
         return ""
     }
 
-    current = stripEmbeddedPhotoCaption(current)
+    current = stripInlineSignup(stripEmbeddedPhotoCaption(current))
     current = ARTICLE_CHROME_MAILTO_REGEX.replace(current, " ")
     val wsj = isWsjSourceLabel(sourceLabel)
+    val hasProfile = wsj && current.contains("author page for", ignoreCase = true)
     current = stripAuthorProfileLabel(current, wsj)
+    if (hasProfile && ARTICLE_CHROME_MARKET_TICKER_REGEX.matches(current.trimEnd(',', ' '))) return ""
     if (wsj) {
         WSJ_INLINE_FRAGMENT_PATTERNS.forEach { pattern ->
             current = pattern.replace(current, " ")
@@ -340,6 +342,7 @@ private fun articleChromeInlineSkipReason(
     val padded = " $lower "
 
     if (isEmbedCopyNotice(normalized)) return "embed-copy-status"
+    if (isSummaryWidgetLabel(normalized)) return "summary-widget-label"
 
     if (looksLikeSubstackProfileOrRecommendationChrome(normalized)) {
         return "substack-profile-or-recommendation"
@@ -392,6 +395,7 @@ private fun articleChromeInlineSkipReason(
         "print",
         "email",
         "copy link",
+        "give this article",
         "utility bar",
         "all rights reserved",
         "quick summary",

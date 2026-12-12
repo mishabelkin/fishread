@@ -84,22 +84,17 @@ internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciati
         }
     }
 
-    DOTTED_ACRONYM_REGEX.findAll(text).forEach { match ->
+    DottedInitialisms.inProse.findAll(text).forEach { match ->
         val start = match.range.first
         val end = match.range.last + 1
         if (overlaps(start, end)) {
             return@forEach
         }
 
-        val lettersOnly = match.value.filter(Char::isLetterOrDigit)
-        if (lettersOnly.length >= 2) {
-            hints += SpeechPronunciationHint(
-                start = start,
-                end = end,
-                spokenText = lettersOnly.toCharArray().joinToString(" ") { it.toString() },
-                kind = SpeechPronunciationHintKind.SpellOut
-            )
-        }
+        val suffix = if (match.value.endsWith('.') && endsSentence(text, end)) "." else ""
+        hints += SpeechPronunciationHint(start, end,
+            spelledInitials(match.value) + suffix,
+            SpeechPronunciationHintKind.SpellOut)
     }
 
     return hints.sortedBy { it.start }
@@ -109,8 +104,15 @@ internal fun buildSpeechPlaybackPlan(segmentText: String, startOffset: Int = 0):
     val start = startOffset.coerceIn(0, segmentText.length)
     val text = segmentText.substring(start)
     val allHints = pronunciationHintsForPlayback(segmentText)
-    val hints = if (start == 0) allHints else allHints.filter { it.start >= start }
-        .map { it.copy(start = it.start - start, end = it.end - start) }
+    val hints = if (start == 0) allHints else allHints.mapNotNull { hint ->
+        if (hint.end <= start) return@mapNotNull null
+        // On a mid-initialism resume, replay one token rather than send ".i."
+        // to the voice. Range callbacks still refer to the unplayed source suffix.
+        if (hint.start < start && !DottedInitialisms.isToken(segmentText.substring(hint.start, hint.end))) {
+            return@mapNotNull null
+        }
+        hint.copy(start = maxOf(0, hint.start - start), end = hint.end - start)
+    }
     if (hints.isEmpty()) {
         return SpeechPlaybackPlan(
             spokenText = text,
@@ -178,10 +180,12 @@ internal fun speechBoundaryMask(text: String): String {
         val end = match.range.last + 1
         protect(match.range.first, if (rule.canEndSentence && endsSentence(text, end)) end - 1 else end)
     }
-    BOUNDARY_ONLY.findAll(text).forEach { match ->
+    fun protectFinalDot(match: MatchResult) {
         val last = match.range.last
-        protect(match.range.first, if (endsSentence(text, last + 1)) last else last + 1)
+        protect(match.range.first, if (text[last] == '.' && endsSentence(text, last + 1)) last else last + 1)
     }
+    DottedInitialisms.inProse.findAll(text).forEach(::protectFinalDot)
+    BOUNDARY_ONLY.findAll(text).forEach(::protectFinalDot)
     personalNames(text).forEach { protect(it.range.first, it.range.last + 1) }
     UserPronunciationRules.hints(text).forEach { hint ->
         // Preserve terminal punctuation on a rule but never split inside it.
@@ -193,7 +197,7 @@ internal fun speechBoundaryMask(text: String): String {
 
 private val SENTENCE_START = Regex("""(?:The|A|An|I|We|He|She|It|They|This|That|These|Those|There|Then|Next|But|However|Another)\b""")
 private val CLOSERS = "\"'\u201d\u2019)]"
-private fun endsSentence(text: String, end: Int): Boolean {
+internal fun endsSentence(text: String, end: Int): Boolean {
     var next = end
     while (next < text.length && text[next] in CLOSERS) next++
     if (next == text.length || text[next] == '\n') return true
@@ -202,8 +206,7 @@ private fun endsSentence(text: String, end: Int): Boolean {
     return next == text.length || SENTENCE_START.matchesAt(text, next)
 }
 
-private val DOTTED_ACRONYM_REGEX = Regex("""(?<![\p{L}\d])(?:[A-Z]\.){2,}(?![\p{L}\d])""")
-private val BOUNDARY_ONLY = Regex("""(?i)(?<![\p{L}\d])(?:(?:[a-z]\.){2,}|(?:st|sr|jr)\.)(?![\p{L}\d])""")
+private val BOUNDARY_ONLY = Regex("""(?i)(?<![\p{L}\d])(?:st|sr|jr)\.(?![\p{L}\d])""")
 
 private const val NAME_SPACE = """[\p{Zs}\t]+"""
 private val PERSONAL_NAME = Regex(
@@ -219,6 +222,14 @@ private fun personalNames(text: String) = PERSONAL_NAME.findAll(text).filter { m
 
 private val INITIAL = Regex("""[A-Zv]\.""")
 private val LETTER_NAMES = "ay bee cee dee ee eff gee aitch eye jay kay el em en oh pee cue ar ess tee you vee double-you ex why zee".split(" ")
+
+internal fun spelledInitials(token: String): String =
+    DottedInitialisms.letters(token).map { LETTER_NAMES[it.uppercaseChar() - 'A'] }.joinToString(" ")
+
+internal fun pronunciationEditorDefault(word: String): String {
+    if (!DottedInitialisms.isToken(word)) return word
+    return buildSpeechPlaybackPlan(word).spokenText.removeSuffix(".")
+}
 
 private data class Abbreviation(val spokenText: String, val canEndSentence: Boolean, val beforeNumber: Boolean)
 
@@ -240,13 +251,16 @@ private val abbreviations: Map<String, Abbreviation> = buildMap {
         "nov" to "November", "dec" to "December", beforeNumber = true)
 }
 
-private val abbreviationTokens = abbreviations.keys.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
-private val abbreviationPattern = Regex("""(?i)(?<![\p{L}\d])($abbreviationTokens)\.(?!\p{L})""")
+private val abbreviationTokens = abbreviations.keys.sortedByDescending { it.length }.joinToString("|") { key ->
+    key.split('.').joinToString("""\.${DottedInitialisms.GAP}""") { Regex.escape(it) }
+}
+private val abbreviationPattern = Regex("""(?i)(?<![\p{L}\d._@/])($abbreviationTokens)\.(?!\p{L})""")
 private inline fun forEachAbbreviation(text: String, visit: (MatchResult, Abbreviation) -> Unit) {
     if ('.' !in text) return
     for (match in abbreviationPattern.findAll(text)) {
         val end = match.range.last + 1
-        val rule = abbreviations[match.groupValues[1].lowercase()] ?: continue
+        val key = match.groupValues[1].filterNot { it.isWhitespace() && '.' in match.groupValues[1] }.lowercase()
+        val rule = abbreviations[key] ?: continue
         if (rule.beforeNumber) {
             var next = end
             while (next < text.length && text[next].isWhitespace()) next++

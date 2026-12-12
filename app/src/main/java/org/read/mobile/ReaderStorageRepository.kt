@@ -3,6 +3,7 @@ package org.read.mobile
 import android.app.Application
 import android.content.Context
 import android.net.Uri
+import android.util.AtomicFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
@@ -65,7 +66,7 @@ class ReaderStorageRepository(
         snippet: String?
     ): List<BookmarkEntry> {
         return withStorageLock {
-            val block = document.blocks.getOrNull(blockIndex) ?: return@withStorageLock loadBookmarks()
+            val block = document.displayBlocks.getOrNull(blockIndex) ?: return@withStorageLock loadBookmarks()
             val fallbackSnippet = block.text.replace(Regex("\\s+"), " ").trim().take(140)
             val normalizedSnippet = snippet
                 ?.replace(Regex("\\s+"), " ")
@@ -262,7 +263,7 @@ class ReaderStorageRepository(
 
     fun loadUsableCachedDocumentForSource(sourceLabel: String): ReaderDocument? {
         return withStorageLock {
-            loadCachedDocument(sourceLabel)?.takeIf(::shouldUseCachedDocument)?.let { exactMatch ->
+            loadCachedDocument(sourceLabel)?.takeIf(::isReadableSnapshot)?.let { exactMatch ->
                 return@withStorageLock exactMatch
             }
 
@@ -276,7 +277,7 @@ class ReaderStorageRepository(
                     candidate != sourceLabel && canonicalHistorySource(candidate) == canonicalSource
                 }
                 ?.let(::loadCachedDocument)
-                ?.takeIf(::shouldUseCachedDocument)
+                ?.takeIf(::isReadableSnapshot)
         }
     }
 
@@ -288,35 +289,126 @@ class ReaderStorageRepository(
         }
     }
 
-    fun saveDocumentCache(document: ReaderDocument) {
-        withStorageLock {
-            val json = JSONObject()
-                .put("schemaVersion", DOCUMENT_CACHE_SCHEMA_VERSION)
-                .put("title", document.title)
-                .put("sourceLabel", document.sourceLabel)
-                .put("kind", document.kind.name)
-                .put("pageCount", document.pageCount)
-                .put("paragraphCount", document.paragraphCount)
-                .put("headingCount", document.headingCount)
-                .put("metadataBlocks", blocksToJson(document.metadataBlocks))
-                .put("footnoteBlocks", blocksToJson(document.footnoteBlocks))
-                .put("blocks", blocksToJson(document.blocks))
-                .put("presentation", presentationToJson(document.presentation))
-                .put("cleanupDiagnostics", cleanupDiagnosticsToJson(document.cleanupDiagnostics))
-                .put("summary", summaryToJson(document.summary))
+    fun saveDocumentCache(document: ReaderDocument): ReaderDocument = withStorageLock {
+        val previous = loadCachedDocument(document.sourceLabel)
+        val accepted = document.reconcileWith(previous)
+        if (accepted != previous) replaceSnapshot(previous, accepted)
+        accepted
+    }
 
-            val cacheFile = cacheFileFor(document.sourceLabel)
-            cacheFile.writeText(json.toString())
-            cacheFile.setLastModified(System.currentTimeMillis())
-            // The document is saved before it enters history, so it would
-            // otherwise be the only unprotected file — and the one evicted.
-            evictCacheIfNeeded(alsoProtect = cacheFile.nameWithoutExtension)
+    // Read, compare and write under one lock, including writes from "Play later".
+    // A finished job may update its own fields only, never restore an old article.
+    internal fun saveSummary(original: ReaderDocument, summary: ReaderSummary): Boolean = withStorageLock {
+        val current = loadCachedDocument(original.sourceLabel) ?: return@withStorageLock false
+        if (!current.matchesRevision(original)) return@withStorageLock false
+        writeSnapshot(current.copy(summary = summary))
+        true
+    }
+
+    internal fun savePresentation(original: ReaderDocument, result: ReaderDocument): ReaderDocument? = withStorageLock {
+        val current = loadCachedDocument(original.sourceLabel) ?: return@withStorageLock null
+        if (!current.matchesRevision(original) || original.blocks != current.blocks) return@withStorageLock null
+        val updated = current.copy(presentation = result.presentation, cleanupDiagnostics = result.cleanupDiagnostics,
+            junkReports = emptyMap()).restoreReportsFrom(current)
+        val accepted = if (updated.revision == current.revision) updated else updated.copy(summary = null)
+        replaceSnapshot(current, accepted)
+        accepted
+    }
+
+    internal fun updateJunkReport(original: ReaderDocument, index: Int, reason: JunkReason?): ReaderDocument? =
+        withStorageLock {
+            val current = loadCachedDocument(original.sourceLabel) ?: return@withStorageLock null
+            if (!current.matchesRevision(original) || current.junkReports != original.junkReports) return@withStorageLock null
+            val reports = if (reason == null) {
+                if (index !in current.junkReports) return@withStorageLock null
+                current.junkReports - index
+            } else {
+                if (!current.canReportBlock(index)) return@withStorageLock null
+                current.junkReports + (index to reason)
+            }
+            val updated = current.withReports(reports)
+            replaceSnapshot(current, updated)
+            val preview = buildHistorySummary(updated)
+            val history = loadHistory()
+            if (history.any { it.sourceLabel == current.sourceLabel }) {
+                persistHistory(history.map { if (it.sourceLabel == current.sourceLabel) it.copy(summary = preview) else it })
+            }
+            val queue = loadReadingList()
+            if (queue.any { it.sourceLabel == current.sourceLabel }) {
+                persistReadingList(queue.map { if (it.sourceLabel == current.sourceLabel) it.copy(summary = preview) else it })
+            }
+            updated
         }
+
+    internal fun bookmarks(): List<BookmarkEntry> = withStorageLock { loadBookmarks() }
+
+    private fun replaceSnapshot(previous: ReaderDocument?, updated: ReaderDocument) {
+        if (previous == null || previous.revision == updated.revision) {
+            writeSnapshot(updated)
+            return
+        }
+        // Pre-upgrade checkpoints contain only numeric offsets. The old text
+        // is still available here, even if the article was refreshed immediately.
+        val editor = progressPrefs.edit()
+        for (key in progressKeysFor(previous.sourceLabel)) {
+            for (entry in listOf(key, "speech_$key")) {
+                val raw = progressPrefs.getString(entry, null) ?: continue
+                val json = runCatching { JSONObject(raw) }.getOrNull() ?: continue
+                if (json.has("revision") || json.optBoolean("atHeader")) continue
+                val place = SpeechPlace(json.optInt("blockIndex", -1), json.optInt("charOffset"))
+                editor.putString(entry, json.withAnchor(previous, place).toString())
+            }
+        }
+        editor.apply()
+        val bookmarks = loadBookmarks()
+        val moved = bookmarks.map { bookmark ->
+            if (bookmark.sourceLabel != previous.sourceLabel) return@map bookmark
+            val place = SpeechPlace(bookmark.blockIndex, bookmark.charOffset)
+            val target = PositionAnchor.at(previous, place)?.locate(updated) ?: return@map bookmark
+            bookmark.copy(blockIndex = target.blockIndex, charOffset = target.charOffset,
+                sectionHeading = resolveBookmarkSectionHeading(updated, target.blockIndex))
+        }
+        writeSnapshot(updated)
+        if (moved != bookmarks) persistBookmarks(moved)
+    }
+
+    private fun writeSnapshot(document: ReaderDocument) {
+        val json = JSONObject()
+            .put("schemaVersion", DOCUMENT_CACHE_SCHEMA_VERSION)
+            .put("title", document.title)
+            .put("sourceLabel", document.sourceLabel)
+            .put("kind", document.kind.name)
+            .put("pageCount", document.pageCount)
+            .put("paragraphCount", document.paragraphCount)
+            .put("headingCount", document.headingCount)
+            .put("metadataBlocks", blocksToJson(document.metadataBlocks))
+            .put("footnoteBlocks", blocksToJson(document.footnoteBlocks))
+            .put("blocks", blocksToJson(document.blocks))
+            .put("presentation", presentationToJson(document.presentation))
+            .put("cleanupDiagnostics", cleanupDiagnosticsToJson(document.cleanupDiagnostics))
+            .put("summary", summaryToJson(document.summary))
+            .put("junkReports", JSONObject().apply {
+                document.junkReports.forEach { (index, reason) -> put(index.toString(), reason.name) }
+            })
+
+        val cacheFile = cacheFileFor(document.sourceLabel)
+        val file = AtomicFile(cacheFile)
+        val output = file.startWrite()
+        try {
+            output.write(json.toString().toByteArray(Charsets.UTF_8))
+            file.finishWrite(output)
+        } catch (error: Throwable) {
+            file.failWrite(output)
+            throw error
+        }
+        // The document is saved before it enters history, so it would
+        // otherwise be the only unprotected file — and the one evicted.
+        evictCacheIfNeeded(alsoProtect = cacheFile.nameWithoutExtension)
     }
 
     fun cacheSummary(): CacheSummary {
         return withStorageLock {
-            val files = cacheDir.listFiles().orEmpty().filter { it.isFile }
+            val files = disposableFiles()
             CacheSummary(
                 fileCount = files.size,
                 totalBytes = files.sumOf { it.length().coerceAtLeast(0L) }
@@ -324,24 +416,7 @@ class ReaderStorageRepository(
         }
     }
 
-    fun clearDocumentCache(): CacheClearResult {
-        return withStorageLock {
-            var removedFileCount = 0
-            var freedBytes = 0L
-            cacheDir.listFiles().orEmpty()
-                .filter { it.isFile }
-                .forEach { file ->
-                    freedBytes += file.length().coerceAtLeast(0L)
-                    if (file.delete()) {
-                        removedFileCount += 1
-                    }
-                }
-            CacheClearResult(
-                removedFileCount = removedFileCount,
-                freedBytes = freedBytes
-            )
-        }
-    }
+    fun clearDocumentCache(): CacheClearResult = withStorageLock { pruneOrphanedCacheFiles() }
 
     fun rememberLastOpened(document: ReaderDocument) {
         withStorageLock {
@@ -349,40 +424,50 @@ class ReaderStorageRepository(
         }
     }
 
-    fun saveReadingProgress(sourceLabel: String, blockIndex: Int, scrollOffset: Int, atHeader: Boolean = false) {
+    fun saveReadingProgress(sourceLabel: String, blockIndex: Int, scrollOffset: Int,
+                            atHeader: Boolean = false, document: ReaderDocument? = null) {
         val value = JSONObject().put("blockIndex", blockIndex).put("scrollOffset", scrollOffset)
-            .put("atHeader", atHeader).toString()
+            .put("atHeader", atHeader)
+            .withAnchor(document?.takeUnless { atHeader }, SpeechPlace(blockIndex, 0)).toString()
         val editor = progressPrefs.edit()
         progressKeysFor(sourceLabel).forEach { editor.putString(it, value) }
         editor.apply()
     }
 
-    fun readingProgressFor(sourceLabel: String): ReadingProgress? =
+    fun readingProgressFor(sourceLabel: String, document: ReaderDocument? = null): ReadingProgress? =
         progressKeysFor(sourceLabel).firstNotNullOfOrNull { key ->
             progressPrefs.getString(key, null)?.let { raw ->
                 runCatching {
                     val json = JSONObject(raw)
                     val block = json.getInt("blockIndex")
                     val offset = json.getInt("scrollOffset")
-                    ReadingProgress(block, offset, json.optBoolean("atHeader", block == 0 && offset == 0))
+                    val header = json.optBoolean("atHeader", block == 0 && offset == 0)
+                    if (header) ReadingProgress(0, offset, true) else {
+                        val place = json.restorePlace(document, SpeechPlace(block, 0))
+                        ReadingProgress(place.blockIndex, if (place.charOffset == 0) offset else 0)
+                    }
                 }.getOrNull()
             }
         }
 
-    internal fun speechCheckpoints(sourceLabel: String): SpeechCheckpoints {
+    internal fun speechCheckpoints(sourceLabel: String, document: ReaderDocument? = null): SpeechCheckpoints {
         val keys = progressKeysFor(sourceLabel).map { "speech_$it" }
         return object : SpeechCheckpoints {
-            override fun read(): SpeechPlace? = keys.firstNotNullOfOrNull { key ->
+            override fun readCheckpoint(): SpeechCheckpoint? = keys.firstNotNullOfOrNull { key ->
                 progressPrefs.getString(key, null)?.let { raw ->
                     runCatching {
                         val json = JSONObject(raw)
-                        SpeechPlace(json.getInt("blockIndex"), json.getInt("charOffset"))
+                        val place = json.restorePlace(document, SpeechPlace(json.getInt("blockIndex"), json.getInt("charOffset")))
+                        SpeechCheckpoint(place, json.optLong("pausedAtMs").takeIf { it > 0 })
                     }.getOrNull()
                 }
-            } ?: readingProgressFor(sourceLabel)?.takeUnless { it.atHeader }?.let { SpeechPlace(it.blockIndex, 0) }
+            } ?: readingProgressFor(sourceLabel, document)?.takeUnless { it.atHeader }?.let {
+                SpeechCheckpoint(SpeechPlace(it.blockIndex, 0))
+            }
 
-            override fun save(place: SpeechPlace) {
-                val value = JSONObject().put("blockIndex", place.blockIndex).put("charOffset", place.charOffset).toString()
+            override fun save(place: SpeechPlace, pausedAtMs: Long?) {
+                val value = JSONObject().put("blockIndex", place.blockIndex).put("charOffset", place.charOffset)
+                    .put("pausedAtMs", pausedAtMs).withAnchor(document, place).toString()
                 val editor = progressPrefs.edit()
                 keys.forEach { editor.putString(it, value) }
                 editor.apply()
@@ -544,17 +629,12 @@ class ReaderStorageRepository(
     }
 
     private fun loadCachedDocument(sourceLabel: String): ReaderDocument? {
-        val cacheFile = cacheFileFor(sourceLabel)
-        if (!cacheFile.exists()) {
-            return null
-        }
-
+        val file = AtomicFile(cacheFileFor(sourceLabel))
         return runCatching {
-            val json = JSONObject(cacheFile.readText())
-            if (json.optInt("schemaVersion", 0) != DOCUMENT_CACHE_SCHEMA_VERSION) {
-                cacheFile.delete()
-                return@runCatching null
-            }
+            val json = JSONObject(String(file.readFully(), Charsets.UTF_8))
+            if (json.optInt("schemaVersion", 0) != DOCUMENT_CACHE_SCHEMA_VERSION ||
+                json.optString("sourceLabel") != sourceLabel
+            ) return@runCatching null
             val kind = json.optString("kind").takeIf { it.isNotBlank() }?.let { DocumentKind.valueOf(it) }
                 ?: inferDocumentKind(sourceLabel)
             val webBody = kind == DocumentKind.WEB
@@ -571,12 +651,23 @@ class ReaderStorageRepository(
                 presentation = jsonToPresentation(json.optJSONObject("presentation"), webBody),
                 cleanupDiagnostics = jsonToCleanupDiagnostics(json.optJSONObject("cleanupDiagnostics")),
                 summary = jsonToSummary(json.optJSONObject("summary"))
-            )
+            ).let { document ->
+                val reports = json.optJSONObject("junkReports") ?: return@let document
+                val valid = buildMap {
+                    for (key in reports.keys()) {
+                        val index = key.toIntOrNull() ?: continue
+                        if (index !in document.opening.firstBodyIndex until document.unfilteredBlocks.size) continue
+                        val reason = JunkReason.entries.find { it.name == reports.optString(key) } ?: continue
+                        put(index, reason)
+                    }
+                }
+                document.copy(junkReports = valid)
+            }
         }.getOrNull()
     }
 
     private fun deleteCachedDocument(sourceLabel: String) {
-        cacheFileFor(sourceLabel).delete()
+        AtomicFile(cacheFileFor(sourceLabel)).delete()
     }
 
     private fun restoreLastOpenedDocument(history: List<HistoryEntry>): ReaderDocument? {
@@ -624,50 +715,36 @@ class ReaderStorageRepository(
     private fun cacheFileFor(sourceLabel: String) =
         cacheDir.resolve("${stableCacheKey(sourceLabel)}.json")
 
-    private fun pruneOrphanedCacheFiles(): CacheClearResult {
-        val protectedCacheKeys = buildSet {
-            loadHistory().forEach { add(stableCacheKey(it.sourceLabel)) }
-            loadBookmarks().forEach { add(stableCacheKey(it.sourceLabel)) }
-            loadReadingList().forEach { add(stableCacheKey(it.sourceLabel)) }
-            lastOpenedSourceLabel()?.let { add(stableCacheKey(it)) }
+    // List membership, not file age or size, separates saved snapshots from
+    // disposable downloads. Existing files need no move or schema migration.
+    private fun disposableFiles(alsoProtect: String? = null): List<java.io.File> {
+        val saved = knownSourceLabels().mapTo(hashSetOf(), ::stableCacheKey)
+        return cacheDir.listFiles().orEmpty().filter {
+            it.isFile && it.extension == "json" && it.nameWithoutExtension != alsoProtect &&
+                it.nameWithoutExtension !in saved
         }
+    }
 
-        var removedFileCount = 0
-        var freedBytes = 0L
-        cacheDir.listFiles().orEmpty()
-            .filter { it.isFile }
-            .forEach { file ->
-                val cacheKey = file.nameWithoutExtension
-                if (cacheKey !in protectedCacheKeys) {
-                    freedBytes += file.length().coerceAtLeast(0L)
-                    if (file.delete()) {
-                        removedFileCount += 1
-                    }
-                }
+    private fun pruneOrphanedCacheFiles(): CacheClearResult {
+        var count = 0
+        var bytes = 0L
+        for (file in disposableFiles()) {
+            val size = file.length()
+            if (file.delete()) {
+                count++
+                bytes += size
             }
-
-        return CacheClearResult(
-            removedFileCount = removedFileCount,
-            freedBytes = freedBytes
-        )
+        }
+        return CacheClearResult(count, bytes)
     }
 
     private fun evictCacheIfNeeded(alsoProtect: String? = null): CacheClearResult {
-        val protectedCacheKeys = buildSet {
-            alsoProtect?.let(::add)
-            loadHistory().forEach { add(stableCacheKey(it.sourceLabel)) }
-            loadBookmarks().forEach { add(stableCacheKey(it.sourceLabel)) }
-            loadReadingList().forEach { add(stableCacheKey(it.sourceLabel)) }
-            lastOpenedSourceLabel()?.let { add(stableCacheKey(it)) }
-        }
-
-        val cacheFiles = cacheDir.listFiles().orEmpty().filter { it.isFile }.toMutableList()
+        val cacheFiles = disposableFiles(alsoProtect)
         var totalBytes = cacheFiles.sumOf { it.length().coerceAtLeast(0L) }
         var removedFileCount = 0
         var freedBytes = 0L
 
         val evictionCandidates = cacheFiles
-            .filterNot { it.nameWithoutExtension in protectedCacheKeys }
             .sortedWith(compareBy<java.io.File> { it.lastModified() }.thenBy { it.name })
             .toMutableList()
 
@@ -697,6 +774,7 @@ class ReaderStorageRepository(
                     JSONObject()
                         .put("type", block.type.name)
                         .put("text", block.text)
+                        .apply { if (block.links.isNotEmpty()) put("links", readerLinksJson(block.links)) }
                 )
             }
         }
@@ -807,7 +885,8 @@ class ReaderStorageRepository(
                 // Older caches include player controls. An empty metadata slot is
                 // neither rendered nor spoken, and preserves saved block indices.
                 add(if (webBody && isEmbedCopyNotice(text)) ReaderBlock(ReaderBlockType.Metadata, "")
-                    else ReaderBlock(ReaderBlockType.valueOf(item.getString("type")), text))
+                    else ReaderBlock(ReaderBlockType.valueOf(item.getString("type")), text,
+                        readLinksJson(item.optJSONArray("links"), text)))
             }
         }
     }
@@ -967,6 +1046,9 @@ class ReaderStorageRepository(
             .digest(sourceLabel.toByteArray(StandardCharsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
+
+    private fun isReadableSnapshot(document: ReaderDocument): Boolean =
+        document.displayBlocks.any { it.text.isNotBlank() && it.type in setOf(ReaderBlockType.Paragraph, ReaderBlockType.Heading) }
 
     private fun shouldUseCachedDocument(document: ReaderDocument): Boolean {
         val displayBlocks = document.displayBlocks
@@ -1193,31 +1275,10 @@ class ReaderStorageRepository(
     }
 
     private fun canonicalHistorySource(sourceLabel: String): String {
-        return runCatching {
-            val uri = Uri.parse(sourceLabel)
-            if (uri.scheme.isNullOrBlank()) {
-                normalizeHistoryToken(sourceLabel)
-            } else {
-                buildString {
-                    append(uri.scheme?.lowercase(Locale.US))
-                    append("://")
-                    append(uri.host?.lowercase(Locale.US) ?: "")
-                    val path = uri.path.orEmpty().trimEnd('/')
-                    if (path.isNotBlank()) {
-                        append(path.lowercase(Locale.US))
-                    }
-                    // The query often IS the document (item?id=1 vs item?id=2,
-                    // forum?id=…, ?p=123). Only tracking/share parameters are
-                    // dropped so share links still match the original.
-                    canonicalQueryForHistory(uri.encodedQuery)?.let {
-                        append('?')
-                        append(it)
-                    }
-                }
-            }
-        }.getOrElse {
-            normalizeHistoryToken(sourceLabel)
-        }
+        if (!sourceLabel.startsWith("http://", true) && !sourceLabel.startsWith("https://", true)) return sourceLabel
+        val normalized = normalizeBrowserDocumentIdentity(sourceLabel)
+        val query = canonicalQueryForHistory(normalized.substringAfter('?', ""))
+        return normalized.substringBefore('?') + (query?.let { "?$it" } ?: "")
     }
 
     private fun canonicalQueryForHistory(encodedQuery: String?): String? {

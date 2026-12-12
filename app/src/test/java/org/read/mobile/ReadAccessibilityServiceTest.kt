@@ -315,8 +315,8 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
-    fun chooseBestAccessibilityPdfUrlCandidate_prefersAddressBarSignal() {
-        val chosen = chooseBestAccessibilityPdfUrlCandidate(
+    fun chooseBestAccessibilityUrlCandidate_prefersAddressBarPdfToRelatedWebPage() {
+        val chosen = chooseBestAccessibilityUrlCandidate(
             listOf(
                 AccessibilityUrlCandidate(
                     url = "https://example.com/article-about-a-paper",
@@ -337,8 +337,8 @@ class ReadAccessibilityServiceTest {
     }
 
     @Test
-    fun chooseBestAccessibilityPdfUrlCandidate_handlesTwoPageBrowserNoise() {
-        val chosen = chooseBestAccessibilityPdfUrlCandidate(
+    fun chooseBestAccessibilityUrlCandidate_handlesTwoPageBrowserNoise() {
+        val chosen = chooseBestAccessibilityUrlCandidate(
             listOf(
                 AccessibilityUrlCandidate(
                     url = "https://arxiv.org/pdf/2603.26524#page=2",
@@ -389,77 +389,6 @@ class ReadAccessibilityServiceTest {
         )
     }
 
-    @Test
-    fun shouldReopenReaderForCurrentPdfUrl_reopensSamePausedPdfDocument() {
-        assertTrue(
-            shouldReopenReaderForCurrentPdfUrl(
-                state = PlaybackUiState(
-                    currentDocumentId = "https://arxiv.org/pdf/2603.26524",
-                    isSpeaking = false,
-                    hasSegments = true
-                ),
-                currentPdfUrl = "https://arxiv.org/pdf/2603.26524#page=2"
-            )
-        )
-    }
-
-    @Test
-    fun shouldReopenReaderForCurrentPdfUrl_doesNotReopenDifferentPausedPdfDocument() {
-        assertFalse(
-            shouldReopenReaderForCurrentPdfUrl(
-                state = PlaybackUiState(
-                    currentDocumentId = "https://arxiv.org/pdf/2603.26524",
-                    isSpeaking = false,
-                    hasSegments = true
-                ),
-                currentPdfUrl = "https://arxiv.org/pdf/2604.12345"
-            )
-        )
-    }
-
-    @Test
-    fun shouldReopenReaderForCurrentPdfUrl_alwaysReopensWhileSpeaking() {
-        assertTrue(
-            shouldReopenReaderForCurrentPdfUrl(
-                state = PlaybackUiState(
-                    currentDocumentId = "https://arxiv.org/pdf/2603.26524",
-                    isSpeaking = true,
-                    hasSegments = true
-                ),
-                currentPdfUrl = "https://arxiv.org/pdf/2604.12345"
-            )
-        )
-    }
-
-    @Test
-    fun shouldReopenReaderForCurrentUrl_reopensSamePausedWebDocument() {
-        assertTrue(
-            shouldReusePlaybackForCapture(
-                mode = CaptureMode.OPEN,
-                state = PlaybackUiState(
-                    currentDocumentId = "https://example.com/news/story",
-                    isSpeaking = false,
-                    hasSegments = true
-                ),
-                currentUrl = "https://example.com/news/story#comments"
-            )
-        )
-    }
-
-    @Test
-    fun shouldReopenReaderForCurrentUrl_doesNotReopenDifferentPausedWebDocument() {
-        assertFalse(
-            shouldReusePlaybackForCapture(
-                mode = CaptureMode.OPEN,
-                state = PlaybackUiState(
-                    currentDocumentId = "https://example.com/news/story",
-                    isSpeaking = false,
-                    hasSegments = true
-                ),
-                currentUrl = "https://example.com/other-story"
-            )
-        )
-    }
 
     @Test
     fun mergeAccessibilityBlocks_joinsWrappedLinesIntoParagraphs() {
@@ -900,9 +829,10 @@ class ReadAccessibilityServiceTest {
                 "ARTIFICIAL INTELLIGENCE Skip to... falling Nikkei, Author page for Amrith Ramkumar Amrith Ramkumar Hang Seng, Shanghai, BSE Sensex, rising Singapore, Kospi,",
                 "Anthropic Chief Executive Dario Amodei DENIS BALIBOUSE/REUTERS",
                 "Quick Summary View more",
-                "The White House opposes a plan from Anthropic to expand access to its powerful artificial-intelligence model Mythos, complicating the rollout of an AI tool capable of carrying out cyberattacks and sowing widespread disruptions online.",
+                "The generated overview discusses the administration's objections to the proposed expansion.",
                 "This summary was generated with AI and reviewed by an editor.",
                 "about how we use artificial intelligence in our journalism.",
+                "The White House opposes a plan from Anthropic to expand access to its powerful artificial-intelligence model Mythos, complicating the rollout of an AI tool capable of carrying out cyberattacks and sowing widespread disruptions online.",
                 "Anthropic recently proposed letting roughly 70 additional companies and organizations use Mythos, which would have brought the total number of entities with access to about 120, people familiar with the matter said. Administration officials told the company they oppose the move because of concerns about security, the people said. Some White House officials also worried that Anthropic wouldn't have access to enough Utility Bar computing power to serve that many more entities without hampering the government's ability to use it effectively, one of the people said.",
                 "The White House is involved in the rollout of Mythos because of the national-security risks posed by the model. Its ability to find and exploit software vulnerabilities has rattled government agencies and companies in recent weeks. The discussions between Anthropic and the White House are meant to address the risks and have served as an Utility Bar attempt to repair the relationship.",
                 "Anthropic recently proposed letting roughly 70 additional companies and organizations use Mythos, which would have brought the total number of entities with access to about 120, people familiar with the matter said. Administration officials told the company they oppose the move because of concerns about security, the people said. Some White House officials also worried that Anthropic wouldn't have access to enough computing power to serve that many more entities without hampering the government's ability to use it effectively, one of the people said.",
@@ -923,6 +853,8 @@ class ReadAccessibilityServiceTest {
         assertTrue(joined.contains("relationship is still complicated"))
         assertFalse(joined.contains("Utility Bar"))
         assertFalse(joined.contains("Quick Summary"))
+        assertFalse(joined.contains("generated overview"))
+        assertFalse(joined.contains("Asia Dow"))
         assertFalse(joined.contains("ARTIFICIAL INTELLIGENCE Skip"))
         assertFalse(joined.contains("DENIS BALIBOUSE"))
         assertFalse(joined.contains("The Global AI Race"))

@@ -1,5 +1,6 @@
 package org.read.mobile
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -502,9 +503,11 @@ class ReaderDocumentLoaderWebCleanupTest {
             .filter { it.type == ReaderBlockType.Paragraph }
             .map { it.text }
 
-        assertTrue(paragraphTexts.any { it.contains("first article paragraph rendered in a div") })
-        assertTrue(paragraphTexts.any { it.contains("second article paragraph rendered in the same div-based structure") })
-        assertTrue(paragraphTexts.any { it.contains("third article paragraph") })
+        assertEquals(listOf(
+            "This is the first article paragraph rendered in a div rather than a p tag, and it still has enough substance to be treated as real reading content for the document loader.",
+            "This is the second article paragraph rendered in the same div-based structure, and it should also survive extraction instead of disappearing from the reading view.",
+            "This is the third article paragraph, which gives the loader enough body text to treat the article as complete even though the publisher did not use semantic paragraph tags."
+        ), paragraphTexts)
     }
 
     @Test
@@ -633,11 +636,11 @@ class ReaderDocumentLoaderWebCleanupTest {
 
         val loader = ReaderDocumentLoader(RuntimeEnvironment.getApplication())
         val document = loader.loadFromHtml(html, sourceLabel = "https://example.substack.com/p/post-content-markup")
-        val texts = document.blocks.map { it.text }
-
-        assertTrue(texts.any { it.contains("first Substack paragraph inside a post-content markup container") })
-        assertTrue(texts.any { it.contains("second Substack paragraph in the same container") })
-        assertTrue(texts.any { it.contains("third paragraph, giving the loader enough body text") })
+        assertEquals(listOf(
+            "This is the first Substack paragraph inside a post-content markup container, and it should remain readable after extraction.",
+            "This is the second Substack paragraph in the same container, confirming that we still handle the non data-testid shape correctly.",
+            "This is the third paragraph, giving the loader enough body text to treat the page as a full Substack article."
+        ), document.blocks.filter { it.type == ReaderBlockType.Paragraph }.map { it.text })
     }
 
     @Test

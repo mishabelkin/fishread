@@ -46,7 +46,10 @@ internal object UserPronunciationRules {
                     hints += SpeechPronunciationHint(
                         start = start,
                         end = end,
-                        spokenText = rule.spokenAs,
+                        spokenText = if (match.value.endsWith('.') && DottedInitialisms.isToken(match.value) &&
+                            endsSentence(text, end) && rule.spokenAs.last() !in ".!?\u2026") {
+                            rule.spokenAs + "."
+                        } else rule.spokenAs,
                         kind = SpeechPronunciationHintKind.SubstituteText
                     )
                 }
@@ -64,7 +67,8 @@ private val PHRASE_SPACE = Regex("""[\s\p{Zs}]+""")
 internal fun pronunciationRuleRegex(word: String): Regex {
     val trimmed = word.trim()
     val literal = trimmed.split(PHRASE_SPACE).joinToString(PHRASE_SPACE.pattern) { Regex.escape(it) }
-    val pattern = """(?<![\p{L}\p{N}])$literal(?![\p{L}\p{N}])"""
+    val pattern = if (DottedInitialisms.isToken(trimmed)) DottedInitialisms.rulePattern(trimmed)
+        else """(?<![\p{L}\p{N}])$literal(?![\p{L}\p{N}])"""
     return if (trimmed.any { it.isUpperCase() }) {
         Regex(pattern)
     } else {

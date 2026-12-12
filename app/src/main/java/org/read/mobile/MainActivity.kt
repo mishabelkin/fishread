@@ -109,6 +109,7 @@ import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Flag
 import androidx.compose.material.icons.rounded.BookmarkRemove
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -166,6 +167,8 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.toArgb
@@ -279,7 +282,8 @@ class MainActivity : ComponentActivity() {
                     viewModel.openCapturedText(
                         text = capturedText,
                         title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_TITLE),
-                        sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_SOURCE)
+                        sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_SOURCE),
+                        links = ReaderAccessibilityIntents.readLinks(intent, capturedText)
                     )
                     if (autoPlay) {
                         viewModel.requestAutoPlay(playCurrent = false)
@@ -316,7 +320,8 @@ class MainActivity : ComponentActivity() {
                             text = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT),
                             title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TITLE),
                             sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_SOURCE),
-                            url = uri.toString()
+                            url = uri.toString(),
+                            links = ReaderAccessibilityIntents.readLinks(intent, intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT))
                         )
                         viewModel.openUrl(
                             url = uri.toString(),
@@ -388,12 +393,22 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         showDocument && !textSelectionMode && !uiState.isLoading && uiState.errorMessage == null
     }
     val listState = if (readingDocument != null) {
-        rememberArticleListState(readingDocument, viewModel::readingProgressFor, viewModel::saveReadingProgress)
+        rememberArticleListState(readingDocument, { viewModel.readingProgressFor(readingDocument) }) { _, progress ->
+            viewModel.saveReadingProgress(readingDocument, progress)
+        }
     } else key(currentScreen) { rememberLazyListState() }
     var paperDetailsExpanded by rememberSaveable(uiState.document?.sourceLabel) { mutableStateOf(false) }
     var pendingCurrentJump by remember(uiState.document?.sourceLabel) { mutableStateOf(false) }
     var pendingDocumentJumpBlockIndex by remember(uiState.document?.sourceLabel) { mutableStateOf<Int?>(null) }
-    var readerLongPressTarget by remember { mutableStateOf<ReaderLongPressTarget?>(null) }
+    val article = uiState.document
+    var readerLongPressTarget by remember(article?.sourceLabel, article?.revision) {
+        mutableStateOf<ReaderLongPressTarget?>(null)
+    }
+    var reportIndex by remember(article?.sourceLabel, article?.revision) { mutableStateOf<Int?>(null) }
+    var warnings by remember(article?.sourceLabel, article?.revision) { mutableStateOf(emptySet<ExtractionWarning>()) }
+    LaunchedEffect(article?.sourceLabel, article?.revision) {
+        if (article != null) warnings = withContext(Dispatchers.Default) { extractionWarnings(article) }
+    }
     var pronunciationWordToFix by remember { mutableStateOf<String?>(null) }
     var accessibilityServiceEnabled by remember { mutableStateOf(isReadAccessibilityServiceEnabled(context)) }
     var visibleRange by remember { mutableStateOf<IntRange?>(null) }
@@ -488,15 +503,13 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
 
-    val playbackMatchesVisibleDocument = uiState.document?.sourceLabel?.let { sourceLabel ->
-        sourceLabel == ttsController.playbackDocumentId
-    } == true
+    val playbackMatchesVisibleDocument = uiState.document?.let(ttsController::matches) == true
     val manualReaderDragActive by listState.interactionSource.collectIsDraggedAsState()
     val latestManualReaderDragActive by rememberUpdatedState(manualReaderDragActive)
-    var visualPlaybackBlockIndex by remember(uiState.document?.sourceLabel) { mutableStateOf(-1) }
-    var visualPlaybackSegmentRange by remember(uiState.document?.sourceLabel) { mutableStateOf<IntRange?>(null) }
-    var visualPlaybackIsSpeaking by remember(uiState.document?.sourceLabel) { mutableStateOf(false) }
-    val latestPlaybackVisualHolder = remember(uiState.document?.sourceLabel) {
+    var visualPlaybackBlockIndex by remember(uiState.document?.sourceLabel, uiState.document?.revision) { mutableStateOf(-1) }
+    var visualPlaybackSegmentRange by remember(uiState.document?.sourceLabel, uiState.document?.revision) { mutableStateOf<IntRange?>(null) }
+    var visualPlaybackIsSpeaking by remember(uiState.document?.sourceLabel, uiState.document?.revision) { mutableStateOf(false) }
+    val latestPlaybackVisualHolder = remember(uiState.document?.sourceLabel, uiState.document?.revision) {
         MutableHolder(PlaybackVisualSnapshot(blockIndex = -1, segmentRange = null, isSpeaking = false))
     }
 
@@ -506,16 +519,16 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         visualPlaybackIsSpeaking = snapshot.isSpeaking
     }
 
-    LaunchedEffect(showDocument, uiState.document?.sourceLabel) {
-        val visibleSourceLabel = uiState.document?.sourceLabel
-        if (!showDocument || visibleSourceLabel == null) {
+    LaunchedEffect(showDocument, uiState.document?.sourceLabel, uiState.document?.revision) {
+        val visibleDocument = uiState.document
+        if (!showDocument || visibleDocument == null) {
             val emptySnapshot = PlaybackVisualSnapshot(blockIndex = -1, segmentRange = null, isSpeaking = false)
             latestPlaybackVisualHolder.value = emptySnapshot
             applyPlaybackVisualSnapshot(emptySnapshot)
             return@LaunchedEffect
         }
         snapshotFlow {
-            val matches = ttsController.playbackDocumentId == visibleSourceLabel
+            val matches = ttsController.matches(visibleDocument)
             PlaybackVisualSnapshot(
                 blockIndex = if (matches) ttsController.currentBlockIndex else -1,
                 segmentRange = if (matches) ttsController.currentSegmentRange else null,
@@ -550,7 +563,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         ttsController.clearStatus()
     }
 
-    LaunchedEffect(uiState.document?.sourceLabel, ttsController.playbackDocumentId) {
+    LaunchedEffect(uiState.document?.sourceLabel, playbackMatchesVisibleDocument) {
         if (!playbackMatchesVisibleDocument) return@LaunchedEffect
         // A seek is an event, not a position to reapply when returning from History.
         snapshotFlow { ttsController.manualNavigationVersion }.drop(1).collect { version ->
@@ -558,7 +571,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
 
-    LaunchedEffect(uiState.document?.sourceLabel) {
+    LaunchedEffect(uiState.document?.sourceLabel, uiState.document?.revision) {
         uiState.document?.let { document ->
             // Segment building is O(document); off the main thread so the reader's
             // first frame is not blocked. The store synchronizes its own state.
@@ -1487,6 +1500,9 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                 item {
                     ReaderSummaryPanel(
+                        warnings = warnings,
+                        onRestore = { index -> viewModel.updateJunkReport(document, index, null) },
+                        onRefreshArticle = viewModel::refreshOriginalArticle,
                         document = document,
                         uiState = uiState,
                         installedModels = cleanupController.installedModelInfos,
@@ -1560,7 +1576,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 onLongClickOffset = if (textSelectionMode) {
                                     null
                                 } else {
-                                    { offset ->
+                                    { offset, _ ->
                                         buildBookmarkTargetForOffset(document, skimEntry.blockIndex, offset)?.let { target ->
                                             findMatchingBookmark(
                                                 bookmarks = uiState.bookmarks,
@@ -1624,6 +1640,9 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                     .groupBy { it.blockIndex }
                 item {
                     ReaderSummaryPanel(
+                        warnings = warnings,
+                        onRestore = { index -> viewModel.updateJunkReport(document, index, null) },
+                        onRefreshArticle = viewModel::refreshOriginalArticle,
                         document = document,
                         uiState = uiState,
                         installedModels = cleanupController.installedModelInfos,
@@ -1686,6 +1705,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                         when (block.type) {
                             ReaderBlockType.Heading -> ReaderBlockText(
                                 text = block.text,
+                                links = block.links,
                                 active = isCurrentSpeechBlock,
                                 activeRange = if (isCurrentSpeechBlock) visualPlaybackSegmentRange else null,
                                 textStyle = MaterialTheme.typography.headlineMedium,
@@ -1702,8 +1722,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 onClickOffset = { offset ->
                                     ttsController.speakFromBlockOffset(document, index, offset)
                                 },
-                                onLongClickOffset = { offset ->
-                                    readerLongPressTarget = readerLongPressTargetFor(index, block.text, offset)
+                                onLongClickOffset = { offset, anchor ->
+                                    readerLongPressTarget = readerLongPressTargetFor(index, block, offset, anchor)
                                 },
                                 onActiveLineMetricsChanged = if (isCurrentSpeechBlock) {
                                     { lineIndex, lineTop, lineBottom ->
@@ -1744,6 +1764,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                             ReaderBlockType.Paragraph -> ReaderBlockText(
                                 text = block.text,
+                                links = block.links,
                                 active = isCurrentSpeechBlock,
                                 activeRange = if (isCurrentSpeechBlock) visualPlaybackSegmentRange else null,
                                 textStyle = MaterialTheme.typography.bodyLarge,
@@ -1765,8 +1786,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                     null
                                 },
                                 onLongClickOffset = if (canStartReadingHere) {
-                                    { offset ->
-                                        readerLongPressTarget = readerLongPressTargetFor(index, block.text, offset)
+                                    { offset, anchor ->
+                                        readerLongPressTarget = readerLongPressTargetFor(index, block, offset, anchor)
                                     }
                                 } else {
                                     null
@@ -1846,6 +1867,17 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
 
+    reportIndex?.let { index ->
+        if (article != null) ReportJunkDialog(
+            text = article.displayBlocks[index].text,
+            onReport = { reason ->
+                reportIndex = null
+                viewModel.updateJunkReport(article, index, reason)
+            },
+            onDismiss = { reportIndex = null }
+        )
+    }
+
     readerLongPressTarget?.let { target ->
         val document = uiState.document
         val bookmarkTarget = document?.let { buildBookmarkTargetForOffset(it, target.blockIndex, target.offset) }
@@ -1860,6 +1892,18 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
         ReaderLongPressDialog(
             word = target.word,
+            link = target.link,
+            anchor = target.anchor,
+            onOpenLink = { url ->
+                readerLongPressTarget = null
+                if (safeReaderUrl(url)) {
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addCategory(Intent.CATEGORY_BROWSABLE))
+                    } catch (_: ActivityNotFoundException) {
+                        android.widget.Toast.makeText(context, R.string.error_unable_to_open_url, android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
             hasBookmark = existingBookmark != null,
             onToggleBookmark = {
                 if (existingBookmark != null) {
@@ -1878,14 +1922,21 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                 pronunciationWordToFix = target.word
                 readerLongPressTarget = null
             },
+            onReport = if (document?.canReportBlock(target.blockIndex) == true) {
+                {
+                    readerLongPressTarget = null
+                    reportIndex = target.blockIndex
+                }
+            } else null,
             onDismiss = { readerLongPressTarget = null }
         )
     }
 
     pronunciationWordToFix?.let { word ->
         val existing = ttsController.pronunciationRules.firstOrNull { it.word == word }
+            ?: ttsController.pronunciationRules.firstOrNull { pronunciationRuleRegex(it.word).matches(word) }
         PronunciationEditDialog(
-            initialWord = word,
+            initialWord = existing?.word ?: word,
             initialSpokenAs = existing?.spokenAs.orEmpty(),
             onPreview = ttsController::previewPronunciation,
             onSave = { savedWord, spokenAs ->
@@ -1961,7 +2012,7 @@ private fun ListeningControlsBarHost(
     document: ReaderDocument,
     onSeekRequested: () -> Unit
 ) {
-    val playbackActiveForDocument = ttsController.playbackDocumentId == document.sourceLabel
+    val playbackActiveForDocument = ttsController.matches(document)
     ListeningControlsBar(
         ttsController = ttsController,
         document = document,
@@ -2991,7 +3042,9 @@ internal fun summarySpeechText(summaryText: String): String {
         val text = line.text.trim()
         when {
             text.isBlank() -> null
-            line.kind == SummaryDisplayLineKind.Heading -> text.removeSuffix(":") + "."
+            line.kind == SummaryDisplayLineKind.Heading -> text.removeSuffix(":").let {
+                if (it.lastOrNull() in listOf('.', '!', '?')) it else "$it."
+            }
             text.last() in ".!?" -> text
             else -> "$text."
         }
@@ -3812,6 +3865,7 @@ private fun buildSelectableDocumentSpannable(
 @Composable
 private fun ReaderBlockText(
     text: String,
+    links: List<ReaderLink> = emptyList(),
     active: Boolean,
     activeRange: IntRange?,
     textStyle: androidx.compose.ui.text.TextStyle,
@@ -3822,7 +3876,7 @@ private fun ReaderBlockText(
     bookmarkRanges: List<IntRange> = emptyList(),
     citationRanges: List<IntRange> = emptyList(),
     onClickOffset: ((Int) -> Unit)? = null,
-    onLongClickOffset: ((Int) -> Unit)? = null,
+    onLongClickOffset: ((Int, IntOffset) -> Unit)? = null,
     onBookmarkIndicatorClick: ((BookmarkEntry) -> Unit)? = null,
     onBookmarkIndicatorLongClick: ((BookmarkEntry) -> Unit)? = null,
     onActiveLineMetricsChanged: ((Int, Float, Float) -> Unit)? = null,
@@ -3842,6 +3896,7 @@ private fun ReaderBlockText(
     }
     val displayTransform = rememberDisplayTextTransform(
         text = text,
+        links = links,
         readRange = readRange,
         bookmarkRanges = bookmarkRanges,
         citationRanges = citationRanges,
@@ -3856,14 +3911,18 @@ private fun ReaderBlockText(
             ?: 0
         return displayTransform.displayToOriginal[displayOffset]
     }
+    val gestureCoordinates = remember { mutableStateOf<LayoutCoordinates?>(null) }
     val blockInteractionModifier = if (!selectable && (onClickOffset != null || onLongClickOffset != null)) {
-        Modifier.pointerInput(text, bookmarkRanges, onClickOffset, onLongClickOffset) {
+        Modifier.onGloballyPositioned { gestureCoordinates.value = it }
+            .pointerInput(text, bookmarkRanges, onClickOffset, onLongClickOffset) {
             detectTapGestures(
                 onTap = { position ->
                     onClickOffset?.invoke(pointerOffsetFor(position))
                 },
                 onLongPress = { position ->
-                    onLongClickOffset?.invoke(pointerOffsetFor(position))
+                    val coordinates = gestureCoordinates.value?.takeIf { it.isAttached } ?: return@detectTapGestures
+                    val point = coordinates.localToWindow(position)
+                    onLongClickOffset?.invoke(pointerOffsetFor(position), IntOffset(point.x.roundToInt(), point.y.roundToInt()))
                 }
             )
         }
@@ -3922,7 +3981,7 @@ private fun ReaderBlockText(
         )
     }
 
-    if (active && activeRange == null && !hasBookmarks && !hasCitations) {
+    if (active && activeRange == null && !hasBookmarks && !hasCitations && links.isEmpty()) {
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4347,6 +4406,7 @@ private fun PlaybackProgressScrubber(
 @Composable
 private fun rememberDisplayTextTransform(
     text: String,
+    links: List<ReaderLink>,
     readRange: IntRange?,
     bookmarkRanges: List<IntRange>,
     citationRanges: List<IntRange>,
@@ -4357,6 +4417,7 @@ private fun rememberDisplayTextTransform(
 ): DisplayTextTransform {
     return remember(
         text,
+        links,
         readRange,
         bookmarkRanges,
         citationRanges,
@@ -4367,6 +4428,7 @@ private fun rememberDisplayTextTransform(
     ) {
         buildDisplayTextTransform(
             text = text,
+            links = links,
             readRange = readRange,
             bookmarkRanges = bookmarkRanges,
             citationRanges = citationRanges,
@@ -4380,6 +4442,7 @@ private fun rememberDisplayTextTransform(
 
 private fun buildDisplayTextTransform(
     text: String,
+    links: List<ReaderLink>,
     readRange: IntRange?,
     bookmarkRanges: List<IntRange>,
     citationRanges: List<IntRange>,
@@ -4462,6 +4525,14 @@ private fun buildDisplayTextTransform(
 
     originalToDisplay[text.length] = builder.length
     displayToOriginal.add(text.length)
+
+    for (link in links) {
+        val start = originalToDisplay.getOrNull(link.start) ?: continue
+        val end = originalToDisplay.getOrNull(link.end) ?: continue
+        if (start >= 0 && end > start) builder.addStyle(
+            androidx.compose.ui.text.SpanStyle(textDecoration = TextDecoration.Underline), start, end
+        )
+    }
 
     normalizedCitationRanges.forEach { range ->
         val start = range.first.coerceIn(0, text.length)
@@ -5233,7 +5304,15 @@ private fun ReaderOptionsSection(
                     }
 
                     HorizontalDivider()
-                    ListeningQueueSetting(ttsController)
+                    PlaybackSwitchSetting(
+                        R.string.options_smart_rewind, R.string.options_smart_rewind_detail,
+                        ttsController.smartRewind, ttsController::updateSmartRewind
+                    )
+                    HorizontalDivider()
+                    PlaybackSwitchSetting(
+                        R.string.options_queue_title, R.string.options_queue_detail,
+                        ttsController.continueWithReadingList, ttsController::updateContinueWithReadingList
+                    )
                     HorizontalDivider()
                     PronunciationRulesSetting(ttsController)
                 }
@@ -5340,18 +5419,22 @@ private fun ReaderOptionsSection(
 private data class ReaderLongPressTarget(
     val blockIndex: Int,
     val offset: Int,
-    val word: String?
+    val word: String?,
+    val link: ReaderMenuLink?,
+    val anchor: IntOffset
 )
 
-private fun readerLongPressTargetFor(blockIndex: Int, blockText: String, offset: Int): ReaderLongPressTarget {
+private fun readerLongPressTargetFor(blockIndex: Int, block: ReaderBlock, offset: Int, anchor: IntOffset): ReaderLongPressTarget {
+    val blockText = block.text
     val word = wordRangeAtOffset(blockText, offset)?.let { range ->
         blockText.substring(range.first, range.last + 1)
     }
-    return ReaderLongPressTarget(blockIndex = blockIndex, offset = offset, word = word)
+    return ReaderLongPressTarget(blockIndex = blockIndex, offset = offset, word = word,
+        link = readerMenuLinkAt(block, offset), anchor = anchor)
 }
 
 @Composable
-private fun ListeningQueueSetting(ttsController: PdfTtsController) {
+private fun PlaybackSwitchSetting(title: Int, detail: Int, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -5361,16 +5444,16 @@ private fun ListeningQueueSetting(ttsController: PdfTtsController) {
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(stringResource(R.string.options_queue_title), style = MaterialTheme.typography.titleMedium)
+            Text(stringResource(title), style = MaterialTheme.typography.titleMedium)
             Text(
-                stringResource(R.string.options_queue_detail),
+                stringResource(detail),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
         Switch(
-            checked = ttsController.continueWithReadingList,
-            onCheckedChange = ttsController::updateContinueWithReadingList
+            checked = checked,
+            onCheckedChange = onChange
         )
     }
 }
@@ -5457,13 +5540,13 @@ private fun PronunciationEditDialog(
 ) {
     var word by rememberSaveable(initialWord) { mutableStateOf(initialWord) }
     var spokenAs by rememberSaveable(initialWord, initialSpokenAs) {
-        mutableStateOf(initialSpokenAs.ifBlank { initialWord })
+        mutableStateOf(initialSpokenAs.ifBlank { pronunciationEditorDefault(initialWord) })
     }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(R.string.pronunciation_dialog_title)) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = word,
                     onValueChange = { word = it },
@@ -5479,6 +5562,19 @@ private fun PronunciationEditDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                val token = word.trim()
+                if (DottedInitialisms.isToken(token)) {
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        TextButton(onClick = { spokenAs = spelledInitials(token) }) {
+                            Text(stringResource(R.string.pronunciation_spell_out))
+                        }
+                        if (DottedInitialisms.isAi(token)) {
+                            TextButton(onClick = { spokenAs = "artificial intelligence" }) {
+                                Text(stringResource(R.string.pronunciation_expand_ai))
+                            }
+                        }
+                    }
+                }
                 TextButton(onClick = { onPreview(spokenAs) }, enabled = spokenAs.isNotBlank()) {
                     Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))
@@ -5509,11 +5605,19 @@ private fun PronunciationEditDialog(
 @Composable
 private fun ReaderLongPressDialog(
     word: String?,
+    link: ReaderMenuLink?,
+    anchor: IntOffset,
+    onOpenLink: (String) -> Unit,
     hasBookmark: Boolean,
     onToggleBookmark: () -> Unit,
     onFixPronunciation: () -> Unit,
+    onReport: (() -> Unit)?,
     onDismiss: () -> Unit
 ) {
+    if (link != null) {
+        ReaderLinkMenu(link, anchor, word, hasBookmark, { onOpenLink(link.url) }, onToggleBookmark, onFixPronunciation, onReport, onDismiss)
+        return
+    }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(modifier = Modifier.padding(bottom = 24.dp)) {
@@ -5548,6 +5652,14 @@ private fun ReaderLongPressDialog(
                     leadingContent = { Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null) },
                     colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     modifier = Modifier.clickable(onClick = onFixPronunciation)
+                )
+            }
+            if (onReport != null) {
+                ListItem(
+                    headlineContent = { Text(stringResource(R.string.report_junk)) },
+                    leadingContent = { Icon(Icons.Rounded.Flag, contentDescription = null) },
+                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+                    modifier = Modifier.clickable(onClick = onReport)
                 )
             }
         }
@@ -6153,7 +6265,6 @@ private class PdfTtsController(context: android.content.Context) {
     private val positionRepository by lazy { ReaderStorageRepository(appContext as android.app.Application) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val speechSettingsRepository = SpeechSettingsRepository(appContext)
-    private var currentDocumentId: String? = null
     private var voiceProbeTts: TextToSpeech? = null
 
     var isReady by mutableStateOf(false)
@@ -6209,6 +6320,14 @@ private class PdfTtsController(context: android.content.Context) {
 
     var defaultEngineLabel by mutableStateOf<String?>(null)
         private set
+
+    var smartRewind by mutableStateOf(speechSettingsRepository.smartRewind())
+        private set
+
+    fun updateSmartRewind(enabled: Boolean) {
+        speechSettingsRepository.saveSmartRewind(enabled)
+        smartRewind = enabled
+    }
 
     var continueWithReadingList by mutableStateOf(speechSettingsRepository.continueWithReadingList())
         private set
@@ -6313,8 +6432,9 @@ private class PdfTtsController(context: android.content.Context) {
     var isVoiceLoading by mutableStateOf(true)
         private set
 
-    var playbackDocumentId by mutableStateOf<String?>(null)
-        private set
+    // Main.immediate can deliver the first playback state inside init.
+    private var playbackDocumentId by mutableStateOf<String?>(null)
+    private var playbackRevision by mutableStateOf<String?>(null)
 
     val selectedVoiceLabel: String?
         get() = if (selectedVoiceName == null) null else {
@@ -6325,9 +6445,10 @@ private class PdfTtsController(context: android.content.Context) {
         scope.launch {
             ReaderPlaybackStore.uiState.collectLatest { state ->
                 playbackDocumentId = state.currentDocumentId
+                playbackRevision = state.documentRevision
                 isReady = state.isReady
                 isSpeaking = state.isSpeaking
-                isPlaybackRunning = state.isPlaying
+                isPlaybackRunning = state.isPlaying || state.waitingForSpeechEngine
                 hasSegments = state.hasSegments
                 speed = state.speed
                 statusMessage = state.statusMessage
@@ -6341,20 +6462,17 @@ private class PdfTtsController(context: android.content.Context) {
         refreshVoices()
     }
 
-    fun loadDocument(document: ReaderDocument) {
-        val documentId = document.sourceLabel
-        if (currentDocumentId == documentId && playbackDocumentId == documentId && hasSegments) {
-            return
-        }
+    fun matches(document: ReaderDocument): Boolean =
+        playbackDocumentId == document.sourceLabel && playbackRevision == document.revision
 
-        // The listening queue switches documents inside the service; when the
-        // screen catches up with that document it must not pause playback.
-        val alreadyPlayingThisDocument = ReaderPlaybackStore.uiState.value.currentDocumentId == documentId
-        if (currentDocumentId != null && currentDocumentId != documentId && isSpeaking && !alreadyPlayingThisDocument) {
+    fun loadDocument(document: ReaderDocument) {
+        val current = ReaderPlaybackStore.uiState.value
+        if (current.currentDocumentId == document.sourceLabel && current.documentRevision == document.revision &&
+            current.hasSegments) return
+
+        if (current.currentDocumentId != null && (current.isSpeaking || current.isPlaying || current.waitingForSpeechEngine)) {
             ReaderPlaybackService.pause(appContext)
         }
-
-        currentDocumentId = documentId
         ReaderPlaybackStore.loadDocument(document, positionRepository)
         // Opening a document is the strongest signal that play is imminent: bind the
         // TTS engine now so the play tap does not pay the cold-start.

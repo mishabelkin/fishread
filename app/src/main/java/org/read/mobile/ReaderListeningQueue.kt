@@ -37,7 +37,9 @@ internal fun wordRangeAtOffset(text: String, offset: Int): IntRange? {
         return null
     }
     val clamped = offset.coerceIn(0, text.length - 1)
-    return WORD_AT_OFFSET_REGEX.findAll(text).firstOrNull { match ->
+    DottedInitialisms.inProse.findAll(text).firstOrNull { clamped in it.range }?.let { return it.range }
+    val word = WORD_AT_OFFSET_REGEX.findAll(text).firstOrNull { match ->
         clamped in match.range || clamped == match.range.last + 1
-    }?.range
+    } ?: return null
+    return word.range
 }

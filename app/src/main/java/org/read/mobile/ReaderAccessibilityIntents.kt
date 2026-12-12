@@ -17,17 +17,31 @@ object ReaderAccessibilityIntents {
     const val EXTRA_URL_FALLBACK_CAPTURED_SOURCE = "org.read.mobile.extra.URL_FALLBACK_CAPTURED_SOURCE"
     const val EXTRA_AUTO_PLAY = "org.read.mobile.extra.AUTO_PLAY"
 
+    private const val EXTRA_LINKS = "org.read.mobile.extra.LINK_RANGES"
+
+    internal fun readLinks(intent: Intent, text: String?): List<ReaderLink> {
+        val json = intent.getStringExtra(EXTRA_LINKS) ?: return emptyList()
+        if (text == null || json.length > 24_576) return emptyList()
+        return runCatching { readLinksJson(org.json.JSONArray(json), text) }.getOrDefault(emptyList())
+    }
+
+    private fun Intent.putLinks(links: List<ReaderLink>) {
+        if (links.isNotEmpty()) putExtra(EXTRA_LINKS, readerLinksJson(links, 24_570).toString())
+    }
+
     private const val CAPTURED_TEXT_SCHEME = "read-capture"
 
     fun createOpenCapturedTextIntent(
         context: Context,
         text: String,
         title: String? = null,
-        sourceLabel: String? = null
+        sourceLabel: String? = null,
+        links: List<ReaderLink> = emptyList()
     ): Intent {
         return Intent(context, MainActivity::class.java).apply {
             action = ACTION_OPEN_CAPTURED_TEXT
             putExtra(EXTRA_CAPTURED_TEXT, text)
+            putLinks(links)
             putExtra(EXTRA_CAPTURED_TITLE, title)
             putExtra(EXTRA_CAPTURED_SOURCE, sourceLabel)
             addFlags(
@@ -69,6 +83,7 @@ object ReaderAccessibilityIntents {
             action = Intent.ACTION_VIEW
             data = Uri.parse(url)
             fallbackCapture?.let {
+                putLinks(it.links)
                 putExtra(EXTRA_URL_FALLBACK_CAPTURED_TEXT, it.text)
                 putExtra(EXTRA_URL_FALLBACK_CAPTURED_TITLE, it.title)
                 putExtra(EXTRA_URL_FALLBACK_CAPTURED_SOURCE, it.sourceLabel)

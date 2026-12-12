@@ -20,6 +20,7 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,16 +66,20 @@ internal fun ReaderSummaryPanel(
     onToggleExpanded: () -> Unit,
     saved: Boolean,
     onToggleSaved: () -> Unit,
+    onRefreshArticle: () -> Unit,
     onGenerate: (Boolean) -> Unit,
     onChooseModel: () -> Unit,
     isSpeakingSummary: Boolean,
     onToggleListenToSummary: () -> Unit,
-    diagnostics: @Composable () -> Unit
+    diagnostics: @Composable () -> Unit,
+    warnings: Set<ExtractionWarning> = emptySet(),
+    onRestore: (Int) -> Unit = {}
 ) {
     val title = document.opening.headline ?: stringResource(R.string.label_summary_section)
     val link = remember(document.sourceLabel) { summarySourceLink(document.sourceLabel) }
     val savedSummary = document.summary?.takeIf { it.text.isNotBlank() }
-    val active = uiState.isGeneratingSummary
+    val active = uiState.isGeneratingSummary && uiState.summarySource == document.sourceLabel &&
+        uiState.summaryRevision == document.revision
     val models = remember(installedModels, selectedModelId, savedSummary, active,
         uiState.summaryActiveModelStorageKey, uiState.summaryExecutionBackendLabel) {
         summaryModelLabels(installedModels, selectedModelId, savedSummary, active,
@@ -116,12 +121,20 @@ internal fun ReaderSummaryPanel(
                         fontFamily = FontFamily.Serif, fontSize = 20.sp, lineHeight = 24.sp),
                         maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
                 }
+                if (link != null && document.kind == DocumentKind.WEB) {
+                    IconButton(onClick = onRefreshArticle, enabled = !uiState.isLoading) {
+                        Icon(Icons.Rounded.Refresh, stringResource(R.string.action_refresh_article),
+                            tint = secondary, modifier = Modifier.size(20.dp))
+                    }
+                }
                 IconButton(onClick = onToggleSaved) {
                     Icon(if (saved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                         stringResource(if (saved) R.string.action_remove_from_to_read else R.string.action_add_to_to_read),
                         tint = if (saved) colors.primary else secondary, modifier = Modifier.size(20.dp))
                 }
             }
+            ArticleQualityRow(document, warnings, onRestore,
+                onRefreshArticle.takeIf { link != null && document.kind == DocumentKind.WEB && !uiState.isLoading })
             HorizontalDivider(color = lerp(actionSurface, summaryBlue, 0.42f))
             Row(Modifier.fillMaxWidth().background(actionSurface),
                 verticalAlignment = Alignment.CenterVertically) {

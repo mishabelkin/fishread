@@ -80,6 +80,12 @@ class SpeechSettingsRepository(context: Context) {
     }
 
     // Continue with the next unfinished "To read" item when a document ends.
+    fun smartRewind(): Boolean = prefs.getBoolean(KEY_SMART_REWIND, true)
+
+    fun saveSmartRewind(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMART_REWIND, enabled).apply()
+    }
+
     fun continueWithReadingList(): Boolean =
         prefs.getBoolean(KEY_CONTINUE_WITH_READING_LIST, true)
 
@@ -118,6 +124,7 @@ class SpeechSettingsRepository(context: Context) {
         private const val KEY_SELECTED_VOICE_NAME = "selected_voice_name"
         private const val KEY_SELECTED_SPEED = "selected_speed"
         private const val KEY_SELECTED_ENGINE_PACKAGE = "selected_engine_package"
+        private const val KEY_SMART_REWIND = "smart_rewind"
         private const val KEY_CONTINUE_WITH_READING_LIST = "continue_with_reading_list"
         private const val KEY_PRONUNCIATION_RULES = "pronunciation_rules"
     }

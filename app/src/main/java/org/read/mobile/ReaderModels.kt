@@ -4,6 +4,8 @@ data class PdfReaderUiState(
     val urlInput: String = "",
     val isLoading: Boolean = false,
     val isGeneratingSummary: Boolean = false,
+    val summarySource: String? = null,
+    val summaryRevision: String? = null,
     val summaryDraftText: String? = null,
     val summaryActiveModelStorageKey: String? = null,
     val summaryExecutionBackendLabel: String? = null,
@@ -38,10 +40,18 @@ data class ReaderDocument(
     val blocks: List<ReaderBlock>,
     val presentation: ReaderPresentation? = null,
     val cleanupDiagnostics: CleanupRunDiagnostics? = null,
-    val summary: ReaderSummary? = null
+    val summary: ReaderSummary? = null,
+    val junkReports: Map<Int, JunkReason> = emptyMap()
 ) {
-    internal val opening by lazy { resolveReaderOpening(title, displayBlocks, kind, sourceLabel) }
+    internal val unfilteredBlocks get() = presentation?.blocks ?: blocks
+    val displayBlocks by lazy {
+        if (junkReports.isEmpty()) unfilteredBlocks else unfilteredBlocks.mapIndexed { index, block ->
+            if (index in junkReports) ReaderBlock(ReaderBlockType.Metadata, "") else block
+        }
+    }
+    internal val opening by lazy { resolveReaderOpening(title, unfilteredBlocks, kind, sourceLabel) }
     internal val bodyBlocks get() = displayBlocks.subList(opening.firstBodyIndex, displayBlocks.size)
+    internal val revision by lazy { textRevision(displayBlocks, opening.firstBodyIndex) }
 }
 
 data class ReaderPresentation(
@@ -167,7 +177,8 @@ data class CacheClearResult(
 
 data class ReaderBlock(
     val type: ReaderBlockType,
-    val text: String
+    val text: String,
+    val links: List<ReaderLink> = emptyList()
 )
 
 enum class ReaderBlockType {
@@ -181,9 +192,6 @@ enum class DocumentKind {
     PDF,
     WEB
 }
-
-val ReaderDocument.displayBlocks: List<ReaderBlock>
-    get() = presentation?.blocks ?: blocks
 
 object IntentFlags {
     const val readOnly = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION

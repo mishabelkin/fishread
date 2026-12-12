@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.update
 
 data class PlaybackUiState(
     val currentDocumentId: String? = null,
+    val documentRevision: String? = null,
+    val playbackSession: Long = 0,
     val currentTitle: String = "Read!",
     val isReady: Boolean = false,
     val isSpeaking: Boolean = false,
@@ -13,6 +15,7 @@ data class PlaybackUiState(
     // while an utterance is starting, the engine is binding, or the next "To
     // read" item is loading; the UI must offer Pause in those states too.
     val isPlaying: Boolean = false,
+    val waitingForSpeechEngine: Boolean = false,
     val hasSegments: Boolean = false,
     val speed: Float = 1.0f,
     val currentSegmentIndex: Int = 0,
@@ -28,7 +31,8 @@ data class SpeechSegment(
     val text: String,
     val blockIndex: Int,
     val startOffset: Int,
-    val endOffset: Int
+    val endOffset: Int,
+    val sentenceStartOffset: Int = startOffset
 )
 
 private const val ESTIMATED_TTS_WORDS_PER_MINUTE_AT_1X = 170f
@@ -41,9 +45,12 @@ private const val MAX_SPEECH_SEGMENT_CHARS = 300
 
 internal data class SpeechPlace(val blockIndex: Int, val charOffset: Int)
 
+internal data class SpeechCheckpoint(val place: SpeechPlace, val pausedAtMs: Long? = null)
+
 internal interface SpeechCheckpoints {
-    fun read(): SpeechPlace?
-    fun save(place: SpeechPlace)
+    fun readCheckpoint(): SpeechCheckpoint?
+    fun read(): SpeechPlace? = readCheckpoint()?.place
+    fun save(place: SpeechPlace, pausedAtMs: Long? = null)
 }
 
 object ReaderPlaybackStore {
@@ -61,13 +68,14 @@ object ReaderPlaybackStore {
     private var totalSegmentWordUnits: Int = 0
     private var checkpoints: SpeechCheckpoints? = null
     private var lastCheckpoint: SpeechPlace? = null
+    private var pausedAtMs: Long? = null
 
-    private fun checkpointLocked(state: PlaybackUiState) {
+    private fun checkpointLocked(state: PlaybackUiState, force: Boolean = false) {
         val store = checkpoints ?: return
         val segment = segments.getOrNull(state.currentSegmentIndex) ?: return
         val place = SpeechPlace(segment.blockIndex, segment.startOffset + state.currentCharOffset)
-        if (place != lastCheckpoint) {
-            store.save(place)
+        if (force || place != lastCheckpoint) {
+            store.save(place, pausedAtMs)
             lastCheckpoint = place
         }
     }
@@ -76,10 +84,12 @@ object ReaderPlaybackStore {
         val previous = _uiState.value
         val next = withCurrentPlaybackVisualStateLocked(transform(previous))
         _uiState.value = next
-        if (next.currentDocumentId == previous.currentDocumentId &&
+        if (next.playbackSession == previous.playbackSession &&
             (next.currentSegmentIndex != previous.currentSegmentIndex ||
                 next.manualNavigationVersion != previous.manualNavigationVersion || previous.isSpeaking && !next.isSpeaking)) {
-            checkpointLocked(next)
+            val clearPause = pausedAtMs != null && next.manualNavigationVersion != previous.manualNavigationVersion
+            if (clearPause) pausedAtMs = null
+            checkpointLocked(next, force = clearPause)
         }
     }
 
@@ -112,20 +122,25 @@ object ReaderPlaybackStore {
         // A headline-only capture still has something to read: the panel title.
         val first = document.opening.firstBodyIndex.coerceAtMost(document.displayBlocks.lastIndex.coerceAtLeast(0))
         loadDocument(document.sourceLabel, document.opening.headline ?: document.title,
-            document.displayBlocks.subList(first, document.displayBlocks.size), first, repository?.speechCheckpoints(document.sourceLabel))
+            document.displayBlocks.subList(first, document.displayBlocks.size), first,
+            repository?.speechCheckpoints(document.sourceLabel, document), document.revision)
     }
 
     internal fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>, firstBlockIndex: Int = 0,
-                             positions: SpeechCheckpoints? = null) {
+                              positions: SpeechCheckpoints? = null,
+                              revision: String = textRevision(blocks, firstBlockIndex)) {
         synchronized(lock) {
-            if (_uiState.value.currentDocumentId == documentId && segments.isNotEmpty()) {
+            val current = _uiState.value
+            if (current.currentDocumentId == documentId && current.documentRevision == revision && segments.isNotEmpty()) {
                 return
             }
 
-            checkpointLocked(_uiState.value)
+            if (current.isSpeaking) markPaused() else checkpointLocked(current)
             checkpoints = positions
             rebuildSpeechSegments(blocks, firstBlockIndex)
-            val saved = positions?.read()
+            val checkpoint = positions?.readCheckpoint()
+            pausedAtMs = checkpoint?.pausedAtMs
+            val saved = checkpoint?.place
             val index = saved?.let { indexForBlockAndOffset(it.blockIndex, it.charOffset) } ?: 0
             val segment = segments.getOrNull(index)
             val offset = if (saved != null && segment != null && saved.blockIndex == segment.blockIndex &&
@@ -136,6 +151,8 @@ object ReaderPlaybackStore {
             setUiStateLocked {
                 it.copy(
                     currentDocumentId = documentId,
+                    documentRevision = revision,
+                    playbackSession = current.playbackSession + 1,
                     currentTitle = title,
                     currentSegmentIndex = index,
                     currentCharOffset = offset,
@@ -147,6 +164,28 @@ object ReaderPlaybackStore {
                 )
             }
         }
+    }
+
+    internal fun markPaused(nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        if (segments.isEmpty() || pausedAtMs != null) return@synchronized
+        pausedAtMs = nowMs
+        checkpointLocked(_uiState.value, force = true)
+    }
+
+    // Consume the pause exactly once, when transport actually starts. Merely
+    // opening the document, retrying TTS, or queuing another sentence never rewinds.
+    internal fun resumeAfterPause(enabled: Boolean, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        val paused = pausedAtMs ?: return@synchronized
+        pausedAtMs = null
+        val state = _uiState.value
+        val current = segments.getOrNull(state.currentSegmentIndex) ?: return@synchronized
+        val elapsed = nowMs - paused
+        if (enabled && elapsed >= 5_000L) {
+            val target = if (elapsed >= 2 * 60 * 60 * 1_000L) indexForBlock(current.blockIndex)
+                else indexForBlockAndOffset(current.blockIndex, current.sentenceStartOffset)
+            setUiStateLocked { it.copy(currentSegmentIndex = target, currentCharOffset = 0, currentCharEnd = 0) }
+        }
+        checkpointLocked(_uiState.value, force = true)
     }
 
     fun ensureSegments(blocks: List<ReaderBlock>) {
@@ -195,6 +234,10 @@ object ReaderPlaybackStore {
 
     fun setPlaying(playing: Boolean) {
         _uiState.update { it.copy(isPlaying = playing) }
+    }
+
+    fun setWaitingForSpeechEngine(waiting: Boolean) {
+        _uiState.update { it.copy(waitingForSpeechEngine = waiting) }
     }
 
     fun setStatus(message: String?) {
@@ -567,7 +610,7 @@ fun buildSpeechSegments(blocks: List<ReaderBlock>, firstBlockIndex: Int = 0): Li
                     }
                     add(
                         SpeechSegment(
-                            text = "$heading.",
+                            text = if (heading.last() in ".!?") heading else "$heading.",
                             blockIndex = index,
                             startOffset = 0,
                             endOffset = heading.length
@@ -591,7 +634,8 @@ fun buildSpeechSegments(blocks: List<ReaderBlock>, firstBlockIndex: Int = 0): Li
                                     text = cleaned,
                                     blockIndex = index,
                                     startOffset = slice.startOffset,
-                                    endOffset = slice.endOffset
+                                    endOffset = slice.endOffset,
+                                    sentenceStartOffset = slice.sentenceStartOffset
                                 )
                             )
                         }
@@ -607,7 +651,8 @@ fun buildSpeechSegments(blocks: List<ReaderBlock>, firstBlockIndex: Int = 0): Li
 private data class SpeechSlice(
     val text: String,
     val startOffset: Int,
-    val endOffset: Int
+    val endOffset: Int,
+    val sentenceStartOffset: Int = startOffset
 )
 
 // A sentence ends at . ! ? (or an ellipsis) only when whitespace or the end of
@@ -709,7 +754,8 @@ private fun splitSpeechSliceByLength(
             chunks += SpeechSlice(
                 text = trimmedChunk,
                 startOffset = slice.startOffset + index,
-                endOffset = (slice.startOffset + index + trimmedChunk.length).coerceAtMost(slice.endOffset)
+                endOffset = (slice.startOffset + index + trimmedChunk.length).coerceAtMost(slice.endOffset),
+                sentenceStartOffset = slice.startOffset
             )
         }
         index = if (end > index) end else hardEnd
@@ -740,6 +786,10 @@ private fun preferredSpeechChunkEnd(
     return hardEnd
 }
 
+// Keep the punctuation after a dotted initialism: "e.g.," and "A.I.?"
+// contain an abbreviation dot followed by a separate grammatical mark.
+private val REDUNDANT_SPEECH_PUNCTUATION = Regex("""([,;:!?]|(?<![a-zA-Z]\.[a-zA-Z])(?<![a-zA-Z]\. [a-zA-Z])\.)(?:\s*[,.;:!?])+""")
+
 private fun cleanSpeechTextForPlayback(text: String): String {
     if (text.isBlank()) {
         return ""
@@ -760,7 +810,7 @@ private fun cleanSpeechTextForPlayback(text: String): String {
 
     cleaned = cleaned
         .replace(Regex("""\s+([,.;:!?])"""), "$1")
-        .replace(Regex("""([,.;:!?])(?:\s*[,.;:!?])+"""), "$1")
+        .replace(REDUNDANT_SPEECH_PUNCTUATION, "$1")
         .replace(Regex("""\(\s*\)"""), "")
         .replace(Regex("""\[\s*]"""), "")
         .replace(Regex("""\s{2,}"""), " ")

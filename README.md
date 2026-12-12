@@ -34,6 +34,17 @@ gradlew.bat assembleDebug        # build
 gradlew.bat testDebugUnitTest    # run unit tests
 ```
 
+The automated suite uses local fixtures, including generated PDFs and tiny model files.
+The desktop extraction verifier shares the Gradle test runner but is skipped unless
+given an input. To run it explicitly against a saved article:
+
+```powershell
+.\tools\run_extraction_verifier.ps1 -HtmlFile .\article.html -NoOpen
+```
+
+JVM and Robolectric tests do not verify a physical phone's speech engine,
+System UI shortcut, or native model inference.
+
 ## Toolchain
 
 - Gradle wrapper `8.13`

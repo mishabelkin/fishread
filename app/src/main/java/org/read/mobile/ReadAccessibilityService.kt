@@ -19,6 +19,8 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.net.URI
@@ -76,11 +78,9 @@ internal fun looksLikeBrowserPackage(packageName: String): Boolean {
     }
 }
 
-private val photoCaptionId = Regex("""(?:figcaption|(?:photo|image|figure)[_-]?caption)(?:[_-]\d+)?""", RegexOption.IGNORE_CASE)
-
-private fun isBrowserCaptionOrAuthorProfile(node: AccessibilityNodeInfo): Boolean {
+private fun isBrowserWidgetContainer(node: AccessibilityNodeInfo): Boolean {
     val id = node.viewIdResourceName?.substringAfterLast('/')
-    val marked = (id != null && (photoCaptionId.matches(id) || marksAuthorProfile(id))) ||
+    val marked = (id != null && (marksArticleWidget(id) || marksAuthorProfile(id))) ||
         node.className?.toString().equals("figcaption", true) ||
         node.extras.getCharSequence("AccessibilityNodeInfo.roleDescription")?.toString().equals("figcaption", true)
     return marked && looksLikeBrowserPackage(node.packageName?.toString().orEmpty())
@@ -232,25 +232,6 @@ internal fun shouldUseExposedAccessibilityBlocks(
     return true
 }
 
-internal fun shouldReopenReaderForCurrentPdfUrl(
-    state: PlaybackUiState,
-    currentPdfUrl: String
-): Boolean {
-    if (!state.hasSegments) {
-        return false
-    }
-
-    val currentDocumentId = state.currentDocumentId?.trim().orEmpty()
-    if (currentDocumentId.isBlank()) {
-        return false
-    }
-
-    if (state.isSpeaking) {
-        return true
-    }
-
-    return normalizePdfDocumentIdentity(currentDocumentId) == normalizePdfDocumentIdentity(currentPdfUrl)
-}
 
 internal fun shouldReusePlaybackForCapture(
     mode: CaptureMode,
@@ -284,6 +265,8 @@ internal fun normalizeBrowserDocumentIdentity(documentId: String): String {
                 append(scheme)
                 append("://")
                 append(host)
+                val port = uri.port
+                if (port >= 0 && port != (if (scheme == "https") 443 else 80)) append(':').append(port)
                 val path = uri.encodedPath.orEmpty().trimEnd('/')
                 if (path.isNotBlank()) {
                     append(path)
@@ -301,9 +284,6 @@ internal fun normalizeBrowserDocumentIdentity(documentId: String): String {
     }
 }
 
-internal fun normalizePdfDocumentIdentity(documentId: String): String {
-    return normalizeBrowserDocumentIdentity(documentId)
-}
 
 internal data class AccessibilityUrlCandidate(
     val url: String,
@@ -348,16 +328,13 @@ internal fun chooseBestAccessibilityUrlCandidate(candidates: List<AccessibilityU
         ?.url
 }
 
-internal fun chooseBestAccessibilityPdfUrlCandidate(candidates: List<AccessibilityUrlCandidate>): String? {
-    return chooseBestAccessibilityUrlCandidate(candidates)
-        ?.takeIf(::looksLikePdfSessionDocumentId)
-}
 
 internal fun resolveAccessibilityNodeTextCandidate(
     rawText: String?,
-    rawContentDescription: String?
+    rawContentDescription: String?,
+    isLink: Boolean = false
 ): AccessibilityNodeTextCandidate? {
-    val normalizedText = normalizeAccessibilityNodeText(rawText)
+    val normalizedText = withoutWindowHint(normalizeAccessibilityNodeText(rawText), isLink)
     if (normalizedText.isNotBlank()) {
         return AccessibilityNodeTextCandidate(
             text = normalizedText,
@@ -365,7 +342,7 @@ internal fun resolveAccessibilityNodeTextCandidate(
         )
     }
 
-    val normalizedContentDescription = normalizeAccessibilityNodeText(rawContentDescription)
+    val normalizedContentDescription = withoutWindowHint(normalizeAccessibilityNodeText(rawContentDescription), isLink)
     if (!shouldUseAccessibilityContentDescriptionFallback(normalizedContentDescription)) {
         return null
     }
@@ -461,6 +438,7 @@ class ReadAccessibilityService : AccessibilityService() {
         private const val FAST_STALLED_SCROLL_STEPS = 1
         private const val SCROLL_SETTLE_DELAY_MS = 650L
         private const val NEXT_SCROLL_DELAY_MS = 60L
+        private const val CANCEL_WINDOW_MS = 1_100L
         private const val THIN_CAPTURE_RETRY_DELAY_MS = 1_200L
 
         // Rendered nodes persist in the tree, so scrolling two viewports before
@@ -484,6 +462,8 @@ class ReadAccessibilityService : AccessibilityService() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    // Only collection callbacks go here: cancellation must not clear playback menu events.
+    private val captureHandler = Handler(Looper.getMainLooper())
     private var accessibilityButtonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
     private val playbackMenu by lazy {
         AccessibilityPlaybackMenu(
@@ -508,7 +488,8 @@ class ReadAccessibilityService : AccessibilityService() {
                     AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED
             notificationTimeout = 0
             flags = AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
-                AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON
+                AccessibilityServiceInfo.FLAG_REQUEST_ACCESSIBILITY_BUTTON or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
         registerAccessibilityButtonCallbackIfSupported()
     }
@@ -517,23 +498,23 @@ class ReadAccessibilityService : AccessibilityService() {
         maybeTrackBrowserUrl(event)
     }
 
-    override fun onInterrupt() = Unit
+    override fun onInterrupt() = cancelCapture()
 
     override fun onDestroy() {
         unregisterAccessibilityButtonCallbackIfSupported()
         playbackMenu.dismiss()
-        hideCollectingOverlay()
+        cancelCapture()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         unregisterAccessibilityButtonCallbackIfSupported()
         playbackMenu.dismiss()
-        hideCollectingOverlay()
+        cancelCapture()
         return super.onUnbind(intent)
     }
 
-    private fun captureActiveWindowIntoRead(
+    internal fun captureActiveWindowIntoRead(
         mode: CaptureMode = CaptureMode.OPEN,
         root: AccessibilityNodeInfo? = rootInActiveWindow
     ) {
@@ -597,11 +578,11 @@ class ReadAccessibilityService : AccessibilityService() {
                     "Opening browser URL with fallback backup for $currentUrl; backupChars=${browserFallbackCapture?.text?.length ?: 0}"
                 )
                 initialScrollTarget?.recycle()
-                deliverCaptureResult(
+                completeCapture(session,
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = currentUrl,
-                        fallbackCapture = browserFallbackCapture
+                        fallbackCapture = browserFallbackCapture?.withCapturedLinks(session.linkEvidence)
                     )
                 )
                 return
@@ -617,11 +598,11 @@ class ReadAccessibilityService : AccessibilityService() {
                     LOG_TAG,
                     "Opening browser URL without scroll target for $currentUrl; backupChars=${browserFallbackCapture?.text?.length ?: 0}"
                 )
-                deliverCaptureResult(
+                completeCapture(session,
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = currentUrl,
-                        fallbackCapture = browserFallbackCapture
+                        fallbackCapture = browserFallbackCapture?.withCapturedLinks(session.linkEvidence)
                     )
                 )
                 return
@@ -643,8 +624,7 @@ class ReadAccessibilityService : AccessibilityService() {
             initialScrollTarget?.recycle()
             if (shouldAutoScroll) {
                 session.fullyExposedAtStart = windowSummary.alreadyExposedEnough
-                activeCaptureSession = session
-                showCollectingOverlay()
+                beginCapture(session)
                 scheduleNextAutoScrollStep()
             } else {
                 finishCapture(session)
@@ -676,8 +656,7 @@ class ReadAccessibilityService : AccessibilityService() {
         initialScrollTarget?.recycle()
         if (shouldAutoScroll) {
             session.fullyExposedAtStart = windowSummary.alreadyExposedEnough
-            activeCaptureSession = session
-            showCollectingOverlay()
+            beginCapture(session)
             scheduleNextAutoScrollStep()
         } else {
             finishCapture(session)
@@ -687,10 +666,11 @@ class ReadAccessibilityService : AccessibilityService() {
     internal fun extractCapturedBlocks(
         root: AccessibilityNodeInfo,
         visibleOnly: Boolean = true,
-        preserveSourceOrder: Boolean = false
+        preserveSourceOrder: Boolean = false,
+        links: MutableSet<LinkEvidence>? = null
     ): List<String> {
         val rawBlocks = mutableListOf<AccessibilityTextBlock>()
-        collectCandidateBlocks(root, rawBlocks, visibleOnly)
+        collectCandidateBlocks(root, rawBlocks, visibleOnly, links = links)
         return mergeAccessibilityBlocks(rawBlocks, preserveSourceOrder = preserveSourceOrder)
     }
 
@@ -710,7 +690,7 @@ class ReadAccessibilityService : AccessibilityService() {
         // then derive both views from the same snapshot in memory.
         val rawBlocks = mutableListOf<AccessibilityTextBlock>()
         try {
-            collectCandidateBlocks(contentRoot ?: root, rawBlocks, visibleOnly = false)
+            collectCandidateBlocks(contentRoot ?: root, rawBlocks, visibleOnly = false, links = session.linkEvidence)
         } finally {
             if (contentRoot !== cachedRoot) {
                 contentRoot?.recycle()
@@ -727,23 +707,56 @@ class ReadAccessibilityService : AccessibilityService() {
             emptyList()
         }
 
-        var addedCount = 0
         val combinedBlocks = chooseAccessibilitySnapshotBlocks(visibleBlocks, exposedBlocks)
         val combinedChars = combinedBlocks.sumOf { it.length }
 
-        combinedBlocks.forEach { block ->
+        val newBlocks = combinedBlocks.filter { block ->
             val token = normalizeAccessibilityToken(block)
-            if (token.isNotBlank() && session.seenTokens.add(token)) {
-                session.blocks += block
-                addedCount += 1
-            }
+            token.isNotBlank() && session.seenTokens.add(token)
+        }
+        if (browserSourceOrder) {
+            session.blocks = mergeBrowserSnapshots(session.blocks, combinedBlocks)
+        } else {
+            session.blocks = session.blocks + newBlocks
         }
         return WindowCaptureSummary(
-            newBlockCount = addedCount,
+            newBlockCount = newBlocks.size,
+            sawTerminalFooter = newBlocks.takeLast(8).any(::looksLikeCaptureTerminalFooter),
             combinedBlockCount = combinedBlocks.size,
             combinedChars = combinedChars,
             alreadyExposedEnough = isLikelyAlreadyFullyExposed(visibleBlocks, exposedBlocks)
         )
+    }
+
+    private fun beginCapture(session: AccessibilityCaptureSession) {
+        if (activeCaptureSession === session) return
+        activeCaptureSession = session
+        showCollectingOverlay()
+        session.allowDeliveryAt = SystemClock.uptimeMillis() + CANCEL_WINDOW_MS
+    }
+
+    private fun cancelCapture() {
+        captureHandler.removeCallbacksAndMessages(null)
+        activeCaptureSession?.scrollTargetNode?.recycle()
+        activeCaptureSession = null
+        captureMode = CaptureMode.OPEN
+        hideCollectingOverlay()
+    }
+
+    private fun completeCapture(session: AccessibilityCaptureSession, intent: Intent) {
+        // Even a single-screen capture needs a chance to cancel before opening or saving.
+        beginCapture(session)
+        val deliver = Runnable {
+            if (activeCaptureSession !== session) return@Runnable
+            activeCaptureSession = null
+            hideCollectingOverlay()
+            deliverCaptureResult(intent)
+        }
+        if (session.allowDeliveryAt > SystemClock.uptimeMillis()) {
+            captureHandler.postAtTime(deliver, session.allowDeliveryAt)
+        } else {
+            deliver.run()
+        }
     }
 
     // Accessibility services may add TYPE_ACCESSIBILITY_OVERLAY windows without
@@ -758,22 +771,32 @@ class ReadAccessibilityService : AccessibilityService() {
         val density = resources.displayMetrics.density
         fun dp(value: Int): Int = (value * density).toInt()
 
-        val pill = TextView(this).apply {
-            text = getString(R.string.accessibility_capture_collecting)
-            setTextColor(AndroidColor.WHITE)
-            textSize = 13f
-            setPadding(dp(16), dp(10), dp(16), dp(10))
+        val pill = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(16), 0, dp(4), 0)
             background = GradientDrawable().apply {
-                cornerRadius = dp(20).toFloat()
-                setColor(0xCC202124.toInt())
+                cornerRadius = dp(26).toFloat()
+                setColor(0xF220272B.toInt())
             }
+            addView(TextView(context).apply {
+                text = getString(R.string.accessibility_capture_collecting)
+                setTextColor(AndroidColor.WHITE)
+                textSize = 14f
+            }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(Button(context, null, android.R.attr.borderlessButtonStyle).apply {
+                text = getString(R.string.action_cancel)
+                isAllCaps = false
+                setTextColor(0xFF9FE8DE.toInt())
+                minHeight = dp(48)
+                setOnClickListener { cancelCapture() }
+            })
         }
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
@@ -795,7 +818,7 @@ class ReadAccessibilityService : AccessibilityService() {
     }
 
     private fun scheduleNextAutoScrollStep() {
-        mainHandler.postDelayed(
+        captureHandler.postDelayed(
             { runAutoScrollStep() },
             NEXT_SCROLL_DELAY_MS
         )
@@ -858,7 +881,7 @@ class ReadAccessibilityService : AccessibilityService() {
 
         // Second viewport before the settle: rendered nodes persist in the tree,
         // so one collection sweeps both and the 650ms settle is paid once.
-        mainHandler.postDelayed(
+        captureHandler.postDelayed(
             {
                 if (activeCaptureSession !== session) {
                     return@postDelayed
@@ -873,7 +896,7 @@ class ReadAccessibilityService : AccessibilityService() {
                 if (shouldCollect) {
                     settleAndCollect(session, reachedBottom)
                 } else {
-                    mainHandler.postDelayed(
+                    captureHandler.postDelayed(
                         { scheduleNextAutoScrollStep() },
                         INTERMEDIATE_SETTLE_DELAY_MS
                     )
@@ -904,7 +927,7 @@ class ReadAccessibilityService : AccessibilityService() {
     }
 
     private fun settleAndCollect(session: AccessibilityCaptureSession, reachedBottom: Boolean) {
-        mainHandler.postDelayed(
+        captureHandler.postDelayed(
             {
                 if (activeCaptureSession !== session) {
                     return@postDelayed
@@ -939,13 +962,9 @@ class ReadAccessibilityService : AccessibilityService() {
                 // The copyright/print-edition footer is the end of readable
                 // content: stop now instead of scrolling recirculation and
                 // paying the stall tail.
-                val sawTerminalFooter = session.blocks
-                    .takeLast(added.newBlockCount.coerceIn(1, 8))
-                    .any(::looksLikeCaptureTerminalFooter)
-
                 if (
                     reachedBottom ||
-                    sawTerminalFooter ||
+                    added.sawTerminalFooter ||
                     session.scrollStepCount >= MAX_AUTO_SCROLL_STEPS ||
                     session.stalledScrollCount >= stalledScrollLimitFor(session)
                 ) {
@@ -959,7 +978,6 @@ class ReadAccessibilityService : AccessibilityService() {
     }
 
     private fun finishCapture(session: AccessibilityCaptureSession) {
-        activeCaptureSession = null
         session.scrollTargetNode?.recycle()
         session.scrollTargetNode = null
         val browserUrl = session.sourceLabel?.takeIf(::looksLikeBrowserOpenableUrl)
@@ -984,9 +1002,8 @@ class ReadAccessibilityService : AccessibilityService() {
             // hydrating; one delayed re-collect usually finds the full tree.
             if (!session.thinRetryDone && browserUrl != null) {
                 session.thinRetryDone = true
-                activeCaptureSession = session
-                showCollectingOverlay()
-                mainHandler.postDelayed(
+                beginCapture(session)
+                captureHandler.postDelayed(
                     {
                         if (activeCaptureSession !== session) {
                             return@postDelayed
@@ -1000,7 +1017,6 @@ class ReadAccessibilityService : AccessibilityService() {
                 )
                 return
             }
-            hideCollectingOverlay()
             browserUrl?.let { fallbackUrl ->
                 // Attach the capture even when thin: substantive-ness decides
                 // whether it is PREFERRED over the fetch, but a thin snapshot as
@@ -1015,27 +1031,28 @@ class ReadAccessibilityService : AccessibilityService() {
                     LOG_TAG,
                     "Capture too thin for $fallbackUrl (${capturedText.length} chars); opening URL with capture backup"
                 )
-                deliverCaptureResult(
+                completeCapture(session,
                     ReaderAccessibilityIntents.createOpenUrlIntent(
                         context = this,
                         url = fallbackUrl,
-                        fallbackCapture = fallbackCapture
+                        fallbackCapture = fallbackCapture?.withCapturedLinks(session.linkEvidence)
                     )
                 )
                 return
             }
             if (capturedText.length < 120) {
+                cancelCapture()
                 showToast(getString(R.string.accessibility_capture_no_text))
                 return
             }
         }
-        hideCollectingOverlay()
 
         val title = openBlocks.firstOrNull()?.takeIf(::looksLikeCapturedTitle)
-        deliverCaptureResult(
+        completeCapture(session,
             ReaderAccessibilityIntents.createOpenCapturedTextIntent(
                 context = this,
                 text = capturedText,
+                links = resolveReaderLinks(capturedText, session.linkEvidence),
                 title = title,
                 sourceLabel = session.sourceLabel
             )
@@ -1075,7 +1092,8 @@ class ReadAccessibilityService : AccessibilityService() {
                     text = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT),
                     title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TITLE),
                     sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_SOURCE),
-                    url = url
+                    url = url,
+                    links = ReaderAccessibilityIntents.readLinks(intent, intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT))
                 )
                 showToast(getString(R.string.accessibility_saving_for_later))
                 ReaderSaveForLater.saveUrl(this, url, fallbackCapture, onSaved)
@@ -1092,6 +1110,7 @@ class ReadAccessibilityService : AccessibilityService() {
                     text = text,
                     title = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_TITLE),
                     sourceLabel = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_CAPTURED_SOURCE),
+                    links = ReaderAccessibilityIntents.readLinks(intent, text),
                     onDone = onSaved
                 )
             }
@@ -1279,22 +1298,49 @@ class ReadAccessibilityService : AccessibilityService() {
         visibleOnly: Boolean,
         depth: Int = 0,
         ancestorsVisible: Boolean = true,
-        coveredAncestorText: String? = null
+        coveredAncestorText: String? = null,
+        coveredBlockIndex: Int? = null,
+        links: MutableSet<LinkEvidence>? = null
     ) {
-        if ((visibleOnly && !node.isVisibleToUser) || isBrowserCaptionOrAuthorProfile(node)) {
+        if (node.isPassword || (visibleOnly && !node.isVisibleToUser) || isBrowserWidgetContainer(node)) {
             return
         }
 
+        val rawText = node.text
+        val targetUrl = node.extras.getCharSequence("AccessibilityNodeInfo.targetUrl")?.toString()
         val textCandidate = resolveAccessibilityNodeTextCandidate(
-            rawText = node.text?.toString(),
-            rawContentDescription = node.contentDescription?.toString()
+            rawText = rawText?.toString(),
+            rawContentDescription = node.contentDescription?.toString(),
+            isLink = targetUrl != null || node.isClickable
         )
-
         val normalizedCandidate = textCandidate?.text?.replace(ACCESSIBILITY_WHITESPACE_RUN_REGEX, " ")?.trim()
         val coveredByAncestor = !normalizedCandidate.isNullOrBlank() &&
             coveredAncestorText?.contains(normalizedCandidate) == true
+        val included = textCandidate != null && !coveredByAncestor && shouldIncludeNodeText(node, textCandidate)
+        if ((included || coveredByAncestor) && links != null && links.size < 1024 && textCandidate != null) {
+            links.addAll(spannedLinkEvidence(rawText))
+            if (targetUrl != null && safeReaderUrl(targetUrl)) {
+                val label = textCandidate.text
+                val pos = coveredAncestorText?.indexOf(label) ?: -1
+                links += if (coveredAncestorText != null && pos >= 0 && pos == coveredAncestorText.lastIndexOf(label)) {
+                    evidenceAt(coveredAncestorText, pos, pos + label.length, targetUrl)
+                } else LinkEvidence(label, targetUrl)
+            }
+        }
+        // A browser may echo a child's decorated label inside the complete parent paragraph.
+        if (coveredByAncestor && coveredBlockIndex != null && textCandidate != null && (targetUrl != null || node.isClickable)) {
+            val decorated = normalizeAccessibilityNodeText(if (textCandidate.fromContentDescription) {
+                node.contentDescription?.toString()
+            } else rawText?.toString())
+            if (decorated != textCandidate.text) {
+                val parent = output[coveredBlockIndex]
+                output[coveredBlockIndex] = parent.copy(text = parent.text.replace(decorated, textCandidate.text))
+            }
+        }
         var descendantCoverage = coveredAncestorText
-        if (textCandidate != null && !coveredByAncestor && shouldIncludeNodeText(node, textCandidate)) {
+        var descendantBlockIndex = coveredBlockIndex
+        if (included && textCandidate != null) {
+            descendantBlockIndex = output.size
             val bounds = Rect().also(node::getBoundsInScreen)
             output += AccessibilityTextBlock(
                 text = textCandidate.text,
@@ -1314,7 +1360,7 @@ class ReadAccessibilityService : AccessibilityService() {
         for (index in 0 until node.childCount) {
             node.childWithPrefetch(index, depth)?.let { child ->
                 collectCandidateBlocks(child, output, visibleOnly, depth + 1,
-                    ancestorsVisible && node.isVisibleToUser, descendantCoverage)
+                    ancestorsVisible && node.isVisibleToUser, descendantCoverage, descendantBlockIndex, links)
                 child.recycle()
             }
         }
@@ -1382,6 +1428,10 @@ class ReadAccessibilityService : AccessibilityService() {
             return true
         }
 
+        // Chrome can expose just the linked clause as a node. Apply the same
+        // prose test used during merging before judging its length in isolation.
+        if (node.isClickable && looksLikeProseLinkedSpan(normalized)) return true
+
         if (normalized.length < 36 && wordCount < 6 && !isHeading) {
             return if (node.isClickable) {
                 looksLikeInlineLinkedAccessibilityText(normalized)
@@ -1416,7 +1466,8 @@ class ReadAccessibilityService : AccessibilityService() {
             try {
                 val childCandidate = resolveAccessibilityNodeTextCandidate(
                     rawText = child.text?.toString(),
-                    rawContentDescription = child.contentDescription?.toString()
+                    rawContentDescription = child.contentDescription?.toString(),
+                    isLink = child.isClickable
                 ) ?: continue
                 if (childCandidate.text.isBlank()) {
                     continue
@@ -1531,6 +1582,10 @@ class ReadAccessibilityService : AccessibilityService() {
     // captures the page straight away, as it always did. A second tap closes
     // the menu.
     internal fun onAccessibilityButtonTapped() {
+        if (activeCaptureSession != null) {
+            cancelCapture()
+            return
+        }
         if (playbackMenu.isShowing) {
             playbackMenu.dismiss()
             return
@@ -1545,8 +1600,7 @@ class ReadAccessibilityService : AccessibilityService() {
             activePackage == packageName -> startActivity(ReaderAccessibilityIntents.createBackgroundReaderIntent(this))
             // On the home screen there is no page to capture: just open Read!.
             isHomeScreen(activePackage) -> openReadApp()
-            activeCaptureSession != null -> showToast(getString(R.string.accessibility_capture_in_progress))
-            playbackMenu.shouldOpen() -> playbackMenu.show()
+            playbackMenu.shouldOpen() -> playbackMenu.show(runCatching { shortcutBoundsOnScreen() }.getOrNull())
             else -> captureActiveWindowIntoRead(root = root)
         }
     }
@@ -1598,7 +1652,8 @@ internal fun trimBrowserFallbackBlocks(
         return emptyList()
     }
 
-    val withoutTicker = trimPublicationOpening(trimToRepeatedPublicationHeadline(blocks), { it }, { _, text -> text })
+    val article = removeArticleWidgets(blocks, { it }, { _, text -> text })
+    val withoutTicker = trimPublicationOpening(trimToRepeatedPublicationHeadline(article), { it }, { _, text -> text })
     val opening = trimTopicRailBeforeUrlHeadline(withoutTicker, sourceLabel)
     if (opening.isEmpty()) return emptyList()
     val startIndex = findBrowserFallbackStartIndex(opening)
@@ -1660,12 +1715,7 @@ internal fun trimBrowserFallbackBlocks(
             continue
         }
 
-        // Accessibility captures repeat paragraphs two ways: verbatim (once with
-        // widget fragments, once clean) and as auto-scroll overlap, where one copy
-        // is a truncated prefix/suffix of the other. Exact keys catch the former;
-        // for the latter, long-key containment keeps whichever copy is LONGER, so
-        // content is never lost (a short pull quote can only be replaced by the
-        // fuller paragraph that contains it, never the reverse).
+        // Prefer a fuller paragraph unless the extra material is itself a control.
         val blockKey = normalizeAccessibilityToken(normalized)
         if (blockKey.length >= DUPLICATE_BROWSER_FALLBACK_KEY_MIN_LENGTH) {
             if (!seenBlockKeys.add(blockKey)) {
@@ -1677,7 +1727,7 @@ internal fun trimBrowserFallbackBlocks(
                         (existingKey.contains(blockKey) || blockKey.contains(existingKey))
                 }
                 if (overlapIndex >= 0) {
-                    if (normalized.length > trimmed[overlapIndex].length) {
+                    if (preferBrowserBlock(trimmed[overlapIndex], normalized)) {
                         trimmed[overlapIndex] = normalized
                         trimmedKeys[overlapIndex] = blockKey
                     }
@@ -2078,13 +2128,18 @@ private fun looksLikeInlineArticleAccessibilityText(text: String): Boolean {
     return uppercaseInitials >= 1 || normalized.contains(',')
 }
 
+private fun BrowserOpenFallbackCapture.withCapturedLinks(evidence: Collection<LinkEvidence>) =
+    copy(links = resolveReaderLinks(text, evidence))
+
 private data class AccessibilityCaptureSession(
+    var allowDeliveryAt: Long = 0L,
+    val linkEvidence: MutableSet<LinkEvidence> = linkedSetOf(),
     var fullyExposedAtStart: Boolean = false,
     var thinRetryDone: Boolean = false,
     var cyclesSinceCollect: Int = 0,
     // Re-finding the scroll target walks the whole tree; cache it per session.
     var scrollTargetNode: AccessibilityNodeInfo? = null,
-    val blocks: MutableList<String> = mutableListOf(),
+    var blocks: List<String> = emptyList(),
     val seenTokens: MutableSet<String> = linkedSetOf(),
     val sourceLabel: String? = null,
     // The app the capture started in. If another app comes to the front
@@ -2096,6 +2151,7 @@ private data class AccessibilityCaptureSession(
 
 private data class WindowCaptureSummary(
     val newBlockCount: Int,
+    val sawTerminalFooter: Boolean,
     val combinedBlockCount: Int,
     val combinedChars: Int,
     val alreadyExposedEnough: Boolean

@@ -24,7 +24,7 @@ class HistoryPresentationTest {
     @Test
     fun futureTimestampsCountAsToday() {
         val now = at(18, 9)
-        assertEquals(HistoryDateBucket.TODAY, historyDateBucketForHeuristics(at(18, 12), now, zone))
+        assertEquals(HistoryDateBucket.TODAY, historyDateBucketForHeuristics(at(19, 12), now, zone))
     }
 
     @Test

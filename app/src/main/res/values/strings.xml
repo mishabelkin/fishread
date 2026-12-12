@@ -18,7 +18,29 @@
     <string name="loading_reading_local_pdf">Reading the selected PDF on your phone...</string>
     <string name="loading_opening_captured_text">Opening captured text on your phone...</string>
 
-    <string name="message_opened_cached_paper">Opened cached paper.</string>
+    <string name="message_opened_cached_paper">Opened saved copy.</string>
+    <string name="report_junk">Report junk</string>
+    <string name="report_junk_hint">Choose a reason to hide this passage from reading and summaries. Reports stay on this device. Restore it from the title panel.</string>
+    <string name="junk_navigation">Navigation or controls</string>
+    <string name="junk_ad">Advertisement</string>
+    <string name="junk_caption">Image caption</string>
+    <string name="junk_other">Unrelated text</string>
+    <string name="junk_hidden_count">Hidden passages: %1$d</string>
+    <string name="junk_restore">Restore</string>
+    <string name="junk_restored">Passage restored.</string>
+    <string name="junk_hidden">Passage hidden. Review it in the title panel.</string>
+    <string name="junk_update_failed">Could not update this passage. Reopen the document and try again.</string>
+    <string name="extraction_review">Article quality</string>
+    <string name="extraction_access">Sign-in or subscription prompt detected</string>
+    <string name="extraction_incomplete">Article may be incomplete</string>
+    <string name="extraction_repeated">Repeated text detected</string>
+    <string name="extraction_controls">Page controls may be mixed in</string>
+    <string name="extraction_hint">Compare with the original or capture the fully loaded page again. Long-press unwanted text to report it.</string>
+    <string name="action_refresh_article">Refresh original article</string>
+    <string name="message_article_refreshed">Article refreshed.</string>
+    <string name="message_kept_longer_article">The new extract looks incomplete. Kept the longer saved article.</string>
+    <string name="message_refresh_failed_saved">Could not refresh. Showing the saved article.</string>
+    <string name="message_summary_busy">Another summary is still being generated.</string>
     <string name="message_opened_bookmarked_location">Opened bookmarked location.</string>
     <string name="message_opened_reading_list_item">Opened to-read item.</string>
     <string name="message_removed_from_history">Removed from history.</string>
@@ -102,7 +124,7 @@
     <string name="action_rename_bookmark">Rename bookmark</string>
     <string name="action_clear_cache">Clear cache</string>
     <string name="action_keep_cache">Keep cache</string>
-    <string name="action_clear_cached_documents">Clear cached documents</string>
+    <string name="action_clear_cached_documents">Clear temporary files</string>
     <string name="action_open_app">Open app</string>
     <string name="action_open_link">Open link</string>
     <string name="action_pick_pdf">Pick a PDF</string>
@@ -124,6 +146,7 @@
     <string name="label_copy_text_mode">Copy text mode</string>
     <string name="label_copy_text_mode_hint">Drag to select text.</string>
     <string name="action_open_web_link">Open link</string>
+    <string name="link_menu_pronounce_word">Fix pronunciation: “%1$s”</string>
     <string name="label_document_ai_cleanup_title">AI cleanup</string>
     <string name="label_document_ai_cleanup_detail_status_applied">Applied to this document</string>
     <string name="label_document_ai_cleanup_detail_status_ready">Ready for this document</string>
@@ -191,7 +214,7 @@
     <string name="label_bookmark_count">%1$d bookmark%2$s</string>
     <string name="label_bookmarks_more">+%1$d more</string>
     <string name="label_position_fallback">Position %1$d</string>
-    <string name="label_cache_summary">%1$d cached file(s), %2$s total.</string>
+    <string name="label_cache_summary">%1$d temporary file(s), %2$s total.</string>
     <string name="label_current_document_menu">Current</string>
     <string name="label_no_document_bookmarks">No bookmarks in this document</string>
     <string name="label_skimming_title">Skim</string>
@@ -232,8 +255,8 @@
     <string name="dialog_rename_bookmark">Rename bookmark</string>
     <string name="dialog_bookmark_label">Bookmark label</string>
     <string name="dialog_bookmark_label_placeholder">e.g. Main result</string>
-    <string name="dialog_clear_cache_title">Clear cached documents?</string>
-    <string name="dialog_clear_cache_message">This removes downloaded on-device copies for quicker reopen. History, bookmarks, and to-read stay intact, but documents may need to reload next time.\n\n%1$s</string>
+    <string name="dialog_clear_cache_title">Clear temporary files?</string>
+    <string name="dialog_clear_cache_message">Saved copies in History, Bookmarks and To read stay on this device.\n\n%1$s</string>
     <string name="options_title">Settings</string>
     <string name="options_description">Voice, cleanup, and reading tools.</string>
     <string name="options_accessibility_title">Capture from other apps</string>
@@ -362,8 +385,10 @@
     <string name="content_desc_next_sentence">Next sentence</string>
     <string name="content_desc_pause_reading">Pause reading</string>
     <string name="content_desc_resume_reading">Resume reading</string>
-    <string name="accessibility_capture_collecting">Read! is gathering more of the page...</string>
+    <string name="accessibility_capture_collecting">Collecting text...</string>
     <string name="accessibility_capture_opened">Captured text opened in Read!.</string>
+    <string name="options_smart_rewind">Smart rewind</string>
+    <string name="options_smart_rewind_detail">After 5 seconds, replay the sentence. After 2 hours, restart the paragraph.</string>
     <string name="options_queue_title">Continue with To read</string>
     <string name="options_queue_detail">When a document finishes, mark it done and read the next unfinished item in To read.</string>
     <string name="message_queue_opening_next">Opening the next article from To read…</string>
@@ -378,7 +403,9 @@
     <string name="pronunciation_dialog_title">Fix pronunciation</string>
     <string name="pronunciation_dialog_word">Word or phrase as written</string>
     <string name="pronunciation_dialog_spoken_as">Say it as</string>
-    <string name="pronunciation_dialog_hint">For example, enter \"Vladimir V. Putin\" above and \"Vladimir vee Putin\" here.</string>
+    <string name="pronunciation_dialog_hint">Enter how it should sound, without extra periods.</string>
+    <string name="pronunciation_spell_out">Spell out</string>
+    <string name="pronunciation_expand_ai">Artificial intelligence</string>
     <string name="message_pronunciation_saved">Pronunciation saved for %1$s.</string>
     <string name="action_bookmark_here">Bookmark here</string>
     <string name="action_remove_bookmark_here">Remove bookmark</string>
@@ -390,4 +417,5 @@
     <string name="action_listen_to_summary">Listen</string>
     <string name="action_stop_summary_speech">Stop</string>
     <string name="message_tts_engine_not_responding">The speech engine is not responding. Tap play to try again.</string>
+    <string name="message_playback_retry">Audio playback stopped. Tap Play to try again.</string>
 </resources>

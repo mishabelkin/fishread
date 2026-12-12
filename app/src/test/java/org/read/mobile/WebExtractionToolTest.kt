@@ -1,6 +1,7 @@
 package org.read.mobile
 
 import java.io.File
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -30,18 +31,8 @@ class WebExtractionToolTest {
             ?: debugValue("read.debugWebOutputFile", "READ_DEBUG_WEB_OUTPUT_FILE")
         val defaultOutput = File("app/build/reports/extraction-tool/latest.html").absoluteFile
 
-        if (urlInput == null && htmlFile == null && rawHtml == null && pdfFile == null) {
-            println(
-                """
-                Extraction verifier usage:
-                  -Url or -Dread.debugInputUrl=<page url>
-                  -HtmlFile or -Dread.debugWebHtmlFile=<path to saved html>
-                  -PdfFile or -Dread.debugPdfFile=<path to saved pdf>
-                  -OutputFile or -Dread.debugOutputFile=<html report path, optional>
-                """.trimIndent()
-            )
-            return
-        }
+        assumeTrue("Manual extraction verifier: supply a URL, HTML, or PDF to run it.",
+            listOf(urlInput, htmlFile, rawHtml, pdfFile).any { it != null })
 
         val effectiveSourceLabel = urlInput
             ?: htmlFile?.let { File(it).toURI().toString() }

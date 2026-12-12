@@ -91,14 +91,13 @@ class ReaderPlaybackTest {
             blocks = blocks
         )
         ReaderPlaybackStore.setCurrentSegmentIndex(1)
-        val currentSegment = ReaderPlaybackStore.currentSegment()
         ReaderPlaybackStore.markRange(start = 3, end = 9)
 
         val state = ReaderPlaybackStore.uiState.value
-        val expectedRange = currentSegment?.let { (it.startOffset + 3) until (it.startOffset + 9) }
-
-        assertEquals(currentSegment?.blockIndex ?: -1, state.currentBlockIndex)
-        assertEquals(expectedRange, state.currentSegmentRange)
+        val sentenceStart = blocks.single().text.indexOf("Second sentence")
+        assertEquals("Second sentence follows.", ReaderPlaybackStore.currentSegmentText())
+        assertEquals(0, state.currentBlockIndex)
+        assertEquals((sentenceStart + 3) until (sentenceStart + 9), state.currentSegmentRange)
         assertEquals(state.currentBlockIndex, ReaderPlaybackStore.currentBlockIndex())
         assertEquals(state.currentSegmentRange, ReaderPlaybackStore.currentSegmentRange())
     }
@@ -122,57 +121,15 @@ class ReaderPlaybackTest {
     }
 
     @Test
-    fun buildSpeechSegments_stripsBracketedCitationLists() {
-        val blocks = listOf(
-            ReaderBlock(
-                ReaderBlockType.Paragraph,
-                "The result has been replicated [12, 13, 15-18] across multiple studies."
-            )
-        )
-
-        val segments = buildSpeechSegments(blocks)
-
-        assertEquals(1, segments.size)
-        assertFalse(segments[0].text.contains("[12"))
-        assertFalse(segments[0].text.contains("15-18"))
-        assertTrue(segments[0].text.contains("The result has been replicated"))
-        assertTrue(segments[0].text.contains("across multiple studies"))
-    }
-
-    @Test
-    fun buildSpeechSegments_stripsAlphanumericBracketedCitationLists() {
-        val blocks = listOf(
-            ReaderBlock(
-                ReaderBlockType.Paragraph,
-                "The annotated examples [abc23, abc24] support the same conclusion."
-            )
-        )
-
-        val segments = buildSpeechSegments(blocks)
-
-        assertEquals(1, segments.size)
-        assertFalse(segments[0].text.contains("abc23"))
-        assertFalse(segments[0].text.contains("abc24"))
-        assertTrue(segments[0].text.contains("The annotated examples"))
-        assertTrue(segments[0].text.contains("support the same conclusion"))
-    }
-
-    @Test
-    fun buildSpeechSegments_stripsPlusDelimitedBracketedCitationLists() {
-        val blocks = listOf(
-            ReaderBlock(
-                ReaderBlockType.Paragraph,
-                "The synthetic samples [abc+32, abc+33] reinforce the same result."
-            )
-        )
-
-        val segments = buildSpeechSegments(blocks)
-
-        assertEquals(1, segments.size)
-        assertFalse(segments[0].text.contains("abc+32"))
-        assertFalse(segments[0].text.contains("abc+33"))
-        assertTrue(segments[0].text.contains("The synthetic samples"))
-        assertTrue(segments[0].text.contains("reinforce the same result"))
+    fun speechRemovesReferenceListsButKeepsBracketedProseAndSurroundingWords() {
+        for ((written, expected) in listOf(
+            "[12, 13, 15-18]" to "", "[abc23, abc24]" to "", "[abc+32, abc+33]" to "",
+            "[in the control group]" to " [in the control group]"
+        )) {
+            val block = ReaderBlock(ReaderBlockType.Paragraph, "The samples $written support this result.")
+            assertEquals(written, listOf("The samples$expected support this result."),
+                buildSpeechSegments(listOf(block)).map { it.text })
+        }
     }
 
     @Test
@@ -226,7 +183,7 @@ class ReaderPlaybackTest {
         val hints = pronunciationHintsForPlayback("Recent A.I. systems improved quickly.")
 
         assertEquals(1, hints.size)
-        assertEquals("A I", hints.first().spokenText)
+        assertEquals("ay eye", hints.first().spokenText)
         assertEquals(SpeechPronunciationHintKind.SpellOut, hints.first().kind)
     }
 

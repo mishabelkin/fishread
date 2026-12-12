@@ -3,6 +3,7 @@ package org.read.mobile
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -15,6 +16,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.widget.ImageButton
 import android.widget.ImageView
@@ -70,7 +72,7 @@ internal class AccessibilityPlaybackMenu(
         return state.isPlaying && state.hasSegments
     }
 
-    fun show() {
+    fun show(anchor: Rect? = null) {
         if (rootView != null) {
             return
         }
@@ -120,7 +122,7 @@ internal class AccessibilityPlaybackMenu(
         )
         panel.addView(
             captureRow,
-            LinearLayout.LayoutParams(dp(280), LinearLayout.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
         panel.addView(
             pillButton(
@@ -147,16 +149,38 @@ internal class AccessibilityPlaybackMenu(
         }
 
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            dp(308).coerceAtMost(context.resources.displayMetrics.widthPixels),
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = dp(112)
+            if (anchor == null) {
+                gravity = Gravity.CENTER
+            } else {
+                gravity = Gravity.TOP or Gravity.LEFT
+            }
         }
+        // Use the actual measured panel and the system's fitted window origin.
+        // Computing before the first draw avoids flashing the menu at (0, 0).
+        if (anchor != null) panel.viewTreeObserver.addOnPreDrawListener(object : ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                panel.viewTreeObserver.removeOnPreDrawListener(this)
+                val frame = Rect().also(panel::getWindowVisibleDisplayFrame)
+                if (frame.isEmpty) {
+                    params.gravity = Gravity.CENTER
+                } else {
+                    val origin = IntArray(2).also(panel::getLocationOnScreen)
+                    params.width = minOf(params.width, frame.width())
+                    val position = shortcutMenuPosition(frame, anchor, params.width, panel.height, dp(8))
+                    params.x = position.x - origin[0]
+                    params.y = position.y - origin[1]
+                }
+                windowManager().updateViewLayout(panel, params)
+                return false
+            }
+        })
         runCatching {
             windowManager().addView(panel, params)
             rootView = panel
@@ -175,7 +199,7 @@ internal class AccessibilityPlaybackMenu(
                 ellipsize = TextUtils.TruncateAt.END
                 gravity = Gravity.CENTER_HORIZONTAL
             },
-            LinearLayout.LayoutParams(dp(280), LinearLayout.LayoutParams.WRAP_CONTENT)
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
         )
 
         val controls = LinearLayout(context).apply {
@@ -230,7 +254,7 @@ internal class AccessibilityPlaybackMenu(
         // Thin divider between "what is playing" and "this page".
         panel.addView(
             View(context).apply { setBackgroundColor(0x26FFFFFF) },
-            LinearLayout.LayoutParams(dp(280), maxOf(1, dp(1))).apply { bottomMargin = dp(12) }
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxOf(1, dp(1))).apply { bottomMargin = dp(12) }
         )
     }
 

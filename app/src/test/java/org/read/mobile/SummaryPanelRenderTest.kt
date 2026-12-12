@@ -32,11 +32,12 @@ class SummaryPanelRenderTest {
             "content://models/gemma", sizeBytes = 1024, lastModified = 1)
         val title = "Why the next generation of chips is being built closer to home"
         val base = ReaderDocument("Captured text", "https://www.example.org/technology/chips?share=1",
-            DocumentKind.WEB, 1, 0, 1, emptyList(), emptyList(), listOf(ReaderBlock(ReaderBlockType.Heading, title)))
+            DocumentKind.WEB, 1, 1, 1, emptyList(), emptyList(), listOf(ReaderBlock(ReaderBlockType.Heading, title),
+                ReaderBlock(ReaderBlockType.Paragraph, "The article starts here.")))
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             for ((name, expanded, fontScale, dark) in listOf(Preview("collapsed"), Preview("expanded", expanded = true),
-                Preview("large-text", fontScale = 1.7f), Preview("dark", dark = true))) {
+                Preview("large-text", fontScale = 1.7f), Preview("dark", dark = true), Preview("warning"))) {
                 val doc = if (expanded) base.copy(summary = ReaderSummary(model.modelId, 1, "CPU", 12400, "source",
                     "Key points\n- Chip makers are moving closer to their customers.\n- Shorter routes reduce delays.")) else base
                 val view = ComposeView(controller.get())
@@ -45,7 +46,8 @@ class SummaryPanelRenderTest {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                         LocalPdfReaderTheme(darkTheme = dark) {
                             ReaderSummaryPanel(doc, PdfReaderUiState(), listOf(model), model.modelId, expanded,
-                                {}, false, {}, {}, {}, false, {}, {})
+                                {}, false, {}, {}, {}, {}, false, {}, {},
+                                warnings = if (name == "warning") setOf(ExtractionWarning.Incomplete) else emptySet())
                         }
                     }
                 }
@@ -54,7 +56,7 @@ class SummaryPanelRenderTest {
                     MeasureSpec.makeMeasureSpec(800, MeasureSpec.AT_MOST))
                 view.layout(0, 0, 336, view.measuredHeight)
                 assertTrue("Unexpected panel height: " + view.height,
-                    view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else 180))
+                    view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else if (name == "warning") 230 else 180))
                 val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
                 view.draw(Canvas(bitmap))
                 if (!expanded) {

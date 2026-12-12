@@ -3,7 +3,8 @@ package org.read.mobile
 data class BrowserOpenFallbackCapture(
     val text: String,
     val title: String?,
-    val sourceLabel: String
+    val sourceLabel: String,
+    val links: List<ReaderLink> = emptyList()
 )
 
 private const val BROWSER_OPEN_FALLBACK_MIN_CHARS = 80
@@ -39,7 +40,8 @@ internal fun normalizeBrowserOpenFallbackCapture(
     text: String?,
     title: String?,
     sourceLabel: String?,
-    url: String
+    url: String,
+    links: List<ReaderLink> = emptyList()
 ): BrowserOpenFallbackCapture? {
     val normalizedText = text
         ?.replace("\r\n", "\n")
@@ -51,6 +53,7 @@ internal fun normalizeBrowserOpenFallbackCapture(
 
     return BrowserOpenFallbackCapture(
         text = normalizedText,
+        links = if (text == normalizedText) links else emptyList(),
         title = title
             ?.replace(Regex("\\s+"), " ")
             ?.trim()

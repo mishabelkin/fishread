@@ -54,12 +54,13 @@ internal object ReaderSaveForLater {
         text: String,
         title: String?,
         sourceLabel: String?,
+        links: List<ReaderLink> = emptyList(),
         onDone: (ReaderDocument?) -> Unit
     ) {
         val app = context.applicationContext as Application
         scope.launch {
             val document = runCatching {
-                ReaderDocumentLoader(app).loadFromPlainText(text = text, title = title, sourceLabel = sourceLabel)
+                ReaderDocumentLoader(app).loadFromPlainText(text, title, sourceLabel, links)
             }.onFailure { Log.w(LOG_TAG, "Could not build captured text for later", it) }
                 .getOrNull()
             finish(app, document, onDone)
@@ -88,7 +89,7 @@ internal object ReaderSaveForLater {
             return fetched
         }
         return fallbackCapture?.let {
-            loader.loadFromPlainText(text = it.text, title = it.title, sourceLabel = it.sourceLabel)
+            loader.loadFromPlainText(it.text, it.title, it.sourceLabel, it.links)
         } ?: fetched
     }
 
@@ -100,9 +101,9 @@ internal object ReaderSaveForLater {
         val saved = document?.takeIf { it.displayBlocks.isNotEmpty() }?.let { readable ->
             runCatching {
                 val repository = ReaderStorageRepository(app)
-                repository.saveDocumentCache(readable)
-                repository.addDocumentToReadingList(readable)
-                readable
+                val saved = repository.saveDocumentCache(readable)
+                repository.addDocumentToReadingList(saved)
+                saved
             }.onFailure { Log.w(LOG_TAG, "Could not store ${readable.sourceLabel}", it) }
                 .getOrNull()
         }
