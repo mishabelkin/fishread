@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -54,14 +55,15 @@ class PdfReaderViewModel internal constructor(
     // never overwrite the document the user asked for last. All access stays
     // on the main dispatcher.
     private var openGeneration = 0
+    // Cache hits deliberately don't display a loading screen, but they still
+    // take precedence over an automatic advance that starts during the read.
+    private var manualOpenJob: Job? = null
 
     private fun beginDocumentOpen(): Int = ++openGeneration
 
     private fun isCurrentOpen(generation: Int): Boolean = generation == openGeneration
 
-    private val listeningQueueProvider: suspend (String) -> ReaderDocument? = { finishedSourceLabel ->
-        openNextFromReadingList(finishedSourceLabel)
-    }
+    private val listeningQueueProvider: NextDocumentProvider = ::openNextFromReadingList
 
     override fun onCleared() {
         if (ReaderListeningQueue.nextDocumentProvider === listeningQueueProvider) {
@@ -73,10 +75,14 @@ class PdfReaderViewModel internal constructor(
     // Called by the playback service when a document ends. Marks it done in
     // "To read", opens the next unfinished item (cache first, then network),
     // shows it, and returns it so the service can keep reading.
-    private suspend fun openNextFromReadingList(finishedSourceLabel: String): ReaderDocument? {
+    private suspend fun openNextFromReadingList(
+        finishedSourceLabel: String,
+        prepare: suspend (ReaderDocument) -> Unit
+    ): ReaderDocument? {
         // A manual open that starts while the queue is waiting always wins.
         val generation = openGeneration
-        if (_uiState.value.isLoading || _uiState.value.document?.sourceLabel != finishedSourceLabel) return null
+        if (manualOpenJob?.isActive == true || _uiState.value.isLoading ||
+            _uiState.value.document?.sourceLabel != finishedSourceLabel) return null
         var readingList = _uiState.value.readingList
         readingList.firstOrNull { it.sourceLabel == finishedSourceLabel && !it.isDone }?.let { finished ->
             readingList = withContext(Dispatchers.IO) { repository.setReadingListDone(finished, true) }
@@ -94,6 +100,10 @@ class PdfReaderViewModel internal constructor(
             if (!isCurrentOpen(generation)) {
                 return null
             }
+            // The screen must see the new document only after the service owns
+            // its speech plan, or it will interpret the handoff as a manual open.
+            prepare(document)
+            if (!isCurrentOpen(generation)) return null
             requestOpenReaderScreen()
             _uiState.update {
                 it.copy(
@@ -564,7 +574,8 @@ class PdfReaderViewModel internal constructor(
                         document = if (stored && state.document.matchesRevision(document)) {
                             state.document?.copy(summary = finalDocument.summary)
                         } else state.document,
-                        snackbarMessage = if (stored) app.getString(R.string.message_summary_ready) else null
+                        snackbarMessage = app.getString(if (stored) R.string.message_summary_ready
+                            else R.string.message_summary_not_saved)
                     )
                 }
             }.onFailure { error ->
@@ -650,7 +661,7 @@ class PdfReaderViewModel internal constructor(
         val previous = uiState.value.document?.takeIf { refresh && it.sourceLabel == normalized }
         val generation = beginDocumentOpen()
         requestOpenReaderScreen()
-        viewModelScope.launch {
+        manualOpenJob = viewModelScope.launch {
             var backup = previous
             runCatching {
                 val fastCopy = withContext(Dispatchers.IO) {
@@ -741,7 +752,7 @@ class PdfReaderViewModel internal constructor(
     fun openUri(contentResolver: ContentResolver, uri: Uri) {
         val generation = beginDocumentOpen()
         requestOpenReaderScreen()
-        viewModelScope.launch {
+        manualOpenJob = viewModelScope.launch {
             runCatching {
                 if (uri.scheme.equals("content", ignoreCase = true)) {
                     runCatching {
@@ -835,7 +846,7 @@ class PdfReaderViewModel internal constructor(
             val message = app.getString(R.string.error_no_captured_text)
             _uiState.update {
                 it.copy(
-                    errorMessage = message,
+                    errorMessage = if (it.document == null) message else null,
                     snackbarMessage = message
                 )
             }
@@ -844,7 +855,7 @@ class PdfReaderViewModel internal constructor(
 
         val generation = beginDocumentOpen()
         requestOpenReaderScreen()
-        viewModelScope.launch {
+        manualOpenJob = viewModelScope.launch {
             runCatching {
                 _uiState.update {
                     it.copy(
@@ -902,7 +913,7 @@ class PdfReaderViewModel internal constructor(
         cachedMessage: String
     ) {
         val generation = beginDocumentOpen()
-        viewModelScope.launch {
+        manualOpenJob = viewModelScope.launch {
             val cachedDocument = withContext(Dispatchers.IO) {
                 repository.loadUsableCachedDocumentForSource(sourceLabel)
             }
@@ -950,7 +961,7 @@ class PdfReaderViewModel internal constructor(
                     isLoading = false,
                     loadingMessage = "",
                     pendingBookmark = null,
-                    errorMessage = message,
+                    errorMessage = if (it.document == null) message else null,
                     snackbarMessage = message
                 )
             }

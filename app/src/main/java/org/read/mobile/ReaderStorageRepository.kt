@@ -284,6 +284,7 @@ class ReaderStorageRepository(
     fun loadPreferredCachedDocumentForRemoteOpen(sourceLabel: String): ReaderDocument? {
         return withStorageLock {
             loadCachedDocument(sourceLabel)
+                ?.takeIf { it.hasStructuredPostBody || !isSubstackPostUrl(sourceLabel) }
                 ?.takeIf(::shouldUseCachedDocument)
                 ?.takeIf(::isStrongRemoteWebCacheCandidate)
         }
@@ -310,7 +311,9 @@ class ReaderStorageRepository(
         if (!current.matchesRevision(original) || original.blocks != current.blocks) return@withStorageLock null
         val updated = current.copy(presentation = result.presentation, cleanupDiagnostics = result.cleanupDiagnostics,
             junkReports = emptyMap()).restoreReportsFrom(current)
-        val accepted = if (updated.revision == current.revision) updated else updated.copy(summary = null)
+        // Reapplying junk reports clears the intermediate summary. Only the
+        // final visible revision determines whether the saved one is still valid.
+        val accepted = updated.copy(summary = current.summary.takeIf { updated.revision == current.revision })
         replaceSnapshot(current, accepted)
         accepted
     }
@@ -386,6 +389,7 @@ class ReaderStorageRepository(
             .put("blocks", blocksToJson(document.blocks))
             .put("presentation", presentationToJson(document.presentation))
             .put("cleanupDiagnostics", cleanupDiagnosticsToJson(document.cleanupDiagnostics))
+            .put("hasStructuredPostBody", document.hasStructuredPostBody)
             .put("summary", summaryToJson(document.summary))
             .put("junkReports", JSONObject().apply {
                 document.junkReports.forEach { (index, reason) -> put(index.toString(), reason.name) }
@@ -650,6 +654,7 @@ class ReaderStorageRepository(
                 blocks = jsonToBlocks(json.optJSONArray("blocks"), webBody),
                 presentation = jsonToPresentation(json.optJSONObject("presentation"), webBody),
                 cleanupDiagnostics = jsonToCleanupDiagnostics(json.optJSONObject("cleanupDiagnostics")),
+                hasStructuredPostBody = json.optBoolean("hasStructuredPostBody"),
                 summary = jsonToSummary(json.optJSONObject("summary"))
             ).let { document ->
                 val reports = json.optJSONObject("junkReports") ?: return@let document
@@ -774,6 +779,7 @@ class ReaderStorageRepository(
                     JSONObject()
                         .put("type", block.type.name)
                         .put("text", block.text)
+                        .apply { if (block.isQuote) put("quote", true) }
                         .apply { if (block.links.isNotEmpty()) put("links", readerLinksJson(block.links)) }
                 )
             }
@@ -886,7 +892,7 @@ class ReaderStorageRepository(
                 // neither rendered nor spoken, and preserves saved block indices.
                 add(if (webBody && isEmbedCopyNotice(text)) ReaderBlock(ReaderBlockType.Metadata, "")
                     else ReaderBlock(ReaderBlockType.valueOf(item.getString("type")), text,
-                        readLinksJson(item.optJSONArray("links"), text)))
+                        readLinksJson(item.optJSONArray("links"), text), isQuote = item.optBoolean("quote")))
             }
         }
     }

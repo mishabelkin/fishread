@@ -38,6 +38,16 @@ class ReaderCapturedTextTest {
         )
     }
 
+    @Test fun aBylineDoesNotSwallowOpeningProseAboutTheAuthors() {
+        for (opening in listOf("Verified by two independent teams", "The authors returned to school.",
+            "By Friday the results were clear.")) {
+            val parsed = parseCapturedTextReaderContent(
+                "By Jane Doe\n\n$opening\n\nMore observations followed.", "Field notes", "Captured text")
+            assertEquals(listOf("By Jane Doe"), parsed.metadataBlocks.map { it.text })
+            assertEquals(listOf(opening, "More observations followed."), parsed.blocks.map { it.text })
+        }
+    }
+
     @Test
     fun parseCapturedTextReaderContent_extractsTitleAndMetadata() {
         val parsed = parseCapturedTextReaderContent(

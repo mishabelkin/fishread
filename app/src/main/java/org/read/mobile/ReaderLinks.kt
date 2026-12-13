@@ -14,6 +14,31 @@ internal fun safeReaderUrl(url: String): Boolean = url.length in 1..8192 && runC
         !uri.host.isNullOrBlank() && uri.rawUserInfo == null
 }.getOrDefault(false)
 
+private val postSectionPath = Regex("""/i/\d+/[^/]+/?""")
+
+internal fun isPostSectionUrl(url: String, source: String): Boolean {
+    if (!safeReaderUrl(url)) return false
+    val article = runCatching { URI(source) }.getOrNull() ?: return false
+    val target = URI(url)
+    if (!target.host.equals(article.host, ignoreCase = true)) return false
+    return (target.path == article.path && !target.fragment.isNullOrBlank()) ||
+        (article.path.orEmpty().startsWith("/p/") && postSectionPath.matches(target.path.orEmpty()))
+}
+
+// A publication can use a redirect URL rather than #fragment for each section.
+// Only intercept a verified contents entry with one unambiguous heading.
+internal fun ReaderDocument.sectionTargetAt(index: Int, offset: Int): Int? {
+    val block = displayBlocks.getOrNull(index) ?: return null
+    val link = block.links.firstOrNull { offset >= it.start && offset < it.end } ?: return null
+    if (!isPostSectionUrl(link.url, sourceLabel)) return null
+    val contents = displayBlocks.subList(0, index).lastOrNull { it.type == ReaderBlockType.Heading } ?: return null
+    if (!contents.isContentsHeading()) return null
+    val label = block.text.substring(link.start, link.end).trim().removeSuffix(".")
+    return sections.singleOrNull { section ->
+        section.blockIndex > index && section.title.removeSuffix(".").equals(label, true)
+    }?.blockIndex
+}
+
 private val hint = """opens?\s+(?:in\s+)?(?:(?:a|an)\s+)?new\s+(?:window|tab)"""
 private val hintOnly = Regex("""(?i)^\s*[\[(]?\s*$hint\s*[)\]]?[.!]?\s*$""")
 private val parenthesizedHint = Regex("""(?i)\s*(?:\(\s*$hint\s*\)|\[\s*$hint\s*\])""")
@@ -34,7 +59,7 @@ internal fun ReaderBlock.linkEvidence() = links.map { evidenceAt(text, it.start,
 
 internal fun ReaderBlock.withText(newType: ReaderBlockType, newText: String): ReaderBlock =
     if (text == newText) copy(type = newType)
-    else ReaderBlock(newType, newText, resolveReaderLinks(newText, linkEvidence()))
+    else copy(type = newType, text = newText, links = resolveReaderLinks(newText, linkEvidence()))
 
 internal fun evidenceAt(text: String, start: Int, end: Int, url: String) = LinkEvidence(
     text.substring(start, end), url, text.substring(maxOf(0, start - 48), start),

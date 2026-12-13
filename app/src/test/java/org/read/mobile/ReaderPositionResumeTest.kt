@@ -82,6 +82,42 @@ class ReaderPositionResumeTest {
         }
     }
 
+    @Test fun railUsesReplacementListAfterCopyModeAndRevision() {
+        val original = article("rail")
+        val revised = original.copy(blocks = original.blocks.drop(1))
+        val active = mutableStateOf<ReaderDocument?>(original)
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        lateinit var state: LazyListState
+        try {
+            val view = ComposeView(controller.get())
+            controller.get().setContentView(view)
+            view.setContent {
+                val doc = active.value
+                state = if (doc == null) rememberLazyListState()
+                    else rememberArticleListState(doc, { null }) { _, _ -> }
+                LazyColumn(state = state) {
+                    items(1 + (doc?.bodyBlocks?.size ?: 0)) { Spacer(Modifier.height(130.dp)) }
+                }
+            }
+            fun frame() {
+                shadowOf(Looper.getMainLooper()).idleFor(24, TimeUnit.MILLISECONDS)
+                view.measure(MeasureSpec.makeMeasureSpec(320, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(360, MeasureSpec.EXACTLY))
+                view.layout(0, 0, 320, 360)
+            }
+            frame()
+            for (doc in listOf(null, original, revised)) {
+                active.value = doc
+                frame()
+                if (doc == null) continue
+                state.scrubArticle(doc, 0.5f)
+                frame()
+                assertEquals(if (doc === original) 17 else 16, state.firstVisibleItemIndex)
+            }
+        } finally {
+            controller.destroy()
+        }
+    }
+
     @Test fun historyRestoresTheSpokenWordIndependentlyOfTheViewport() {
         val repo = ReaderStorageRepository(RuntimeEnvironment.getApplication())
         val a = article("audio-a")

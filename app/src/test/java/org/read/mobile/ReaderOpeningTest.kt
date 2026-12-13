@@ -9,6 +9,26 @@ class ReaderOpeningTest {
     private fun doc(title: String, vararg blocks: ReaderBlock) = ReaderDocument(
         title, "https://news.example/story", DocumentKind.WEB, 1, 0, 0, emptyList(), emptyList(), blocks.toList())
 
+    @Test fun contentsKeepDisplayIndicesAndExcludeTheTitleHiddenPassagesAndContentsHeading() {
+        val article = doc("River survey", h("River survey"), p("We studied the northern valley."),
+            h("Table of Contents:"), p("Findings"), h("Findings"), p("The water was low."),
+            h("A related story"), h("Findings"), p("The second site was dry."))
+            .copy(junkReports = mapOf(6 to JunkReason.Other))
+        assertEquals(listOf(ReaderSection(4, "Findings"), ReaderSection(7, "Findings")), article.sections)
+        for (section in article.sections) {
+            val item = documentListIndexForBlock(article, section.blockIndex)
+            assertEquals(section.blockIndex, documentBlockForListIndex(article, item))
+        }
+        assertTrue(doc("Report", h("Report"), p("Only the body.")).sections.isEmpty())
+    }
+
+    @Test fun contentsUseTheVisiblePdfPresentationEvenWithoutAnEmbeddedIndex() {
+        val report = doc("Field guide", p("Original unformatted page.")).copy(
+            kind = DocumentKind.PDF, presentation = ReaderPresentation("local", 1, blocks = listOf(
+                h("Field guide"), p("First page."), h("Maps"), p("Second page."), h("Trails"))))
+        assertEquals(listOf(ReaderSection(2, "Maps"), ReaderSection(4, "Trails")), report.sections)
+    }
+
     @Test fun cachedCaptureKeepsHeadlineInPanelAndArticleInSourceOrder() {
         val headline = "Nvidia Tells Partners to Pause Shipments to Southeast Asia"
         val rail = "Nvidia Saga Jensen Huang Returns How It Happened Timeline DC Pushback Streetwise | AI Problems Alice Huang Corporate Culture Founder Mode"

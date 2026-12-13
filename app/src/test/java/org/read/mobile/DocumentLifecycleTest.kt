@@ -146,6 +146,18 @@ class DocumentLifecycleTest {
         assertEquals(18, repo.readingProgressFor(alias)?.scrollOffset)
     }
 
+    @Test fun unchangedCleanupPreservesASummaryGeneratedAfterJunkWasHidden() {
+        val original = article(source, paragraph, "Message from the sponsor.", "Another observation from the field.")
+        repo.saveDocumentCache(original)
+        val filtered = requireNotNull(repo.updateJunkReport(original, 1, JunkReason.Advertisement))
+        assertTrue(repo.saveSummary(filtered, summary))
+        val accepted = requireNotNull(repo.savePresentation(filtered, filtered))
+        assertEquals(filtered.revision, accepted.revision)
+        assertEquals(summary, accepted.summary)
+        assertEquals(summary, repo.loadUsableCachedDocumentForSource(source)?.summary)
+        assertNull(requireNotNull(repo.updateJunkReport(accepted, 1, null)).summary)
+    }
+
     @Test fun staleJobsCannotOverwriteOrResurrectAnArticle() {
         val original = article()
         val changed = article(source, "A correction to the original article.")

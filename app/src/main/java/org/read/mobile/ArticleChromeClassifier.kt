@@ -156,8 +156,28 @@ private val PUBLICATION_ACTION_LABEL = Regex(
 
 internal fun isPublicationActionLabel(lower: String): Boolean = PUBLICATION_ACTION_LABEL.matches(lower)
 
-private val SINGLE_WORD_SENTENCE = Regex("""["'\u2018\u201C]?\p{L}[\p{L}\p{M}'\u2019-]*[.?!\u2026]["'\u2019\u201D]?""")
+private const val SENTENCE_MARKS = ".?!…。！？؟۔।॥"
+private val SINGLE_WORD_SENTENCE = Regex("""["'\u2018\u201C„«「『]?\p{L}[\p{L}\p{M}'\u2019-]*[$SENTENCE_MARKS]["'\u2019\u201D“»」』]?""")
 internal fun isSingleWordArticleSentence(text: String): Boolean = SINGLE_WORD_SENTENCE.matches(text)
+
+internal fun isActionLabel(text: String, labels: Set<String>): Boolean =
+    text in labels || (text.trimEnd('.', '!', '?') in labels &&
+        !(text.endsWith('.') && isSingleWordArticleSentence(text))) || isPublicationActionLabel(text)
+
+// In scripts without case, a capitalized first word cannot distinguish
+// prose from labels. Count letters, not the number of space-delimited words.
+internal fun hasUncasedProse(text: String): Boolean {
+    var letters = 0
+    for (c in text) {
+        if (c.isUpperCase() || c.isLowerCase()) return false
+        if (c.isLetter()) letters++
+    }
+    return letters >= 10 || (letters >= 3 && endsLikeWebSentence(text))
+}
+
+internal fun isShortArticleSentence(text: String): Boolean =
+    endsLikeWebSentence(text) && (isSingleWordArticleSentence(text) ||
+        (' ' in text && text.count(Char::isLetter) >= 3))
 
 internal fun isWsjSourceLabel(sourceLabel: String?): Boolean {
     val lower = sourceLabel?.lowercase(Locale.US) ?: return false
@@ -171,9 +191,10 @@ private fun isNytSourceLabel(sourceLabel: String?): Boolean {
 
 // Interface labels and footer menus do not end like sentences; prose does.
 internal fun endsLikeWebSentence(text: String): Boolean {
-    val last = text.trimEnd().lastOrNull() ?: return false
-    return last == '.' || last == '!' || last == '?' || last == '”' || last == '"' ||
-        last == '’' || last == '\'' || last == '…'
+    val trimmed = text.trimEnd()
+    val last = trimmed.lastOrNull() ?: return false
+    return last in SENTENCE_MARKS || last in "”\"’'“」』" ||
+        (last == '»' && trimmed.getOrNull(trimmed.lastIndex - 1)?.isWhitespace() == false)
 }
 
 // Related-article cards are commonly a headline followed by a sentence-shaped
@@ -405,7 +426,7 @@ private fun articleChromeInlineSkipReason(
         "powered by celtra",
         "market data"
     )
-    if (lower.trimEnd('.', '!', '?') in exactLabels || isPublicationActionLabel(lower)) {
+    if (isActionLabel(lower, exactLabels)) {
         return "short-action-label"
     }
 
@@ -621,7 +642,7 @@ private fun articleChromeTerminalTailReason(
 
     // Footer menus are label runs; a sentence mentioning "contact us" or a
     // company's "privacy policy and terms of service" is prose.
-    val proseSentence = normalized.length > 40 && endsLikeWebSentence(normalized)
+    val proseSentence = endsLikeWebSentence(normalized)
 
     val terminalPrefixes = buildList {
         addAll(listOf("contact us", "site map", "site index", "site information", "skip advertisement"))

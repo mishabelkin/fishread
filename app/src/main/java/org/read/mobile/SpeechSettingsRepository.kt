@@ -79,7 +79,18 @@ class SpeechSettingsRepository(context: Context) {
         editor.commit()
     }
 
-    // Continue with the next unfinished "To read" item when a document ends.
+    fun quoteNarration(): Boolean = prefs.getBoolean(KEY_QUOTE_NARRATION, true)
+
+    fun saveQuoteNarration(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_QUOTE_NARRATION, enabled).apply()
+    }
+
+    fun smartSkipping(): Boolean = prefs.getBoolean(KEY_SMART_SKIPPING, true)
+
+    fun saveSmartSkipping(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMART_SKIPPING, enabled).apply()
+    }
+
     fun smartRewind(): Boolean = prefs.getBoolean(KEY_SMART_REWIND, true)
 
     fun saveSmartRewind(enabled: Boolean) {
@@ -124,6 +135,8 @@ class SpeechSettingsRepository(context: Context) {
         private const val KEY_SELECTED_VOICE_NAME = "selected_voice_name"
         private const val KEY_SELECTED_SPEED = "selected_speed"
         private const val KEY_SELECTED_ENGINE_PACKAGE = "selected_engine_package"
+        private const val KEY_QUOTE_NARRATION = "quote_narration"
+        private const val KEY_SMART_SKIPPING = "smart_skipping"
         private const val KEY_SMART_REWIND = "smart_rewind"
         private const val KEY_CONTINUE_WITH_READING_LIST = "continue_with_reading_list"
         private const val KEY_PRONUNCIATION_RULES = "pronunciation_rules"

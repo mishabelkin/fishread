@@ -50,6 +50,8 @@ internal data class SpeechPlaybackPlan(
     }
 }
 
+private val SPEECH_GAP = Regex(" {2,}")
+
 internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciationHint> {
     if (text.isBlank()) {
         return emptyList()
@@ -60,6 +62,18 @@ internal fun pronunciationHintsForPlayback(text: String): List<SpeechPronunciati
 
     fun overlaps(start: Int, end: Int): Boolean =
         hints.any { start < it.end && end > it.start }
+
+    // Address masks use source-width gaps. Collapse them only in the spoken
+    // string so range callbacks after an address map back to the printed word.
+    if ("  " in text) {
+        SPEECH_GAP.findAll(text).forEach { gap ->
+            val start = gap.range.first
+            val end = gap.range.last + 1
+            val space = if (end < text.length && text[end] in ".,;:!?") "" else " "
+            if (!overlaps(start, end)) hints += SpeechPronunciationHint(
+                start, end, space, SpeechPronunciationHintKind.SubstituteText)
+        }
+    }
 
     forEachAbbreviation(text) { match, rule ->
         val start = match.range.first
@@ -212,7 +226,7 @@ private const val NAME_SPACE = """[\p{Zs}\t]+"""
 private val PERSONAL_NAME = Regex(
     """(?<![\p{L}\d])(\p{Lu}[\p{L}'\u2019-]*\p{Ll})$NAME_SPACE((?:[A-Zv]\.$NAME_SPACE)+)(\p{Lu}[\p{L}'\u2019-]*\p{Ll})\b"""
 )
-private val NUMBER_LABELS = setOf("chapter", "volume", "part", "section", "appendix", "act", "book", "type", "level", "class", "grade")
+private val NUMBER_LABELS = setOf("chapter", "volume", "part", "section", "appendix", "act", "book", "type", "level", "class", "grade", "war", "plan")
 private val REGNAL_TITLE = Regex("""(?i)\b(?:king|queen|pope|emperor)\s+$""")
 private fun personalNames(text: String) = PERSONAL_NAME.findAll(text).filter { match ->
     match.groupValues[1].lowercase() !in NUMBER_LABELS &&
@@ -231,16 +245,20 @@ internal fun pronunciationEditorDefault(word: String): String {
     return buildSpeechPlaybackPlan(word).spokenText.removeSuffix(".")
 }
 
-private data class Abbreviation(val spokenText: String, val canEndSentence: Boolean, val beforeNumber: Boolean)
+private data class Abbreviation(val spokenText: String, val canEndSentence: Boolean,
+                                val beforeNumber: Boolean, val beforeName: Boolean)
 
 private val abbreviations: Map<String, Abbreviation> = buildMap {
-    fun group(vararg entries: Pair<String, String>, canEndSentence: Boolean = false, beforeNumber: Boolean = false) {
-        for ((token, spoken) in entries) put(token, Abbreviation(spoken, canEndSentence, beforeNumber))
+    fun group(vararg entries: Pair<String, String>, canEndSentence: Boolean = false,
+              beforeNumber: Boolean = false, beforeName: Boolean = false) {
+        for ((token, spoken) in entries) put(token, Abbreviation(spoken, canEndSentence, beforeNumber, beforeName))
     }
-    group("mr" to "Mister", "mrs" to "Misses", "ms" to "Miss", "dr" to "Doctor", "prof" to "Professor",
+    group("mr" to "Mister", "mrs" to "Misses", "ms" to "Miss", "dr" to "Doctor")
+    group("prof" to "Professor",
         "sen" to "Senator", "rep" to "Representative", "gov" to "Governor", "lt" to "Lieutenant",
         "sgt" to "Sergeant", "capt" to "Captain", "gen" to "General", "col" to "Colonel", "rev" to "Reverend",
-        "vs" to "versus", "approx" to "approximately", "cf" to "compare", "e.g" to "for example", "i.e" to "that is")
+        beforeName = true)
+    group("vs" to "versus", "approx" to "approximately", "cf" to "compare", "e.g" to "for example", "i.e" to "that is")
     group("et al" to "and colleagues", "a.m" to "A M", "p.m" to "P M", "etc" to "et cetera", "ph.d" to "P H D",
         "m.d" to "M D", "u.s" to "United States", "u.s.a" to "United States", "u.k" to "United Kingdom",
         "e.u" to "European Union", "u.n" to "United Nations", canEndSentence = true)
@@ -261,10 +279,11 @@ private inline fun forEachAbbreviation(text: String, visit: (MatchResult, Abbrev
         val end = match.range.last + 1
         val key = match.groupValues[1].filterNot { it.isWhitespace() && '.' in match.groupValues[1] }.lowercase()
         val rule = abbreviations[key] ?: continue
-        if (rule.beforeNumber) {
+        if (rule.beforeNumber || rule.beforeName) {
             var next = end
             while (next < text.length && text[next].isWhitespace()) next++
-            if (text.getOrNull(next)?.isDigit() != true) continue
+            if (rule.beforeNumber && text.getOrNull(next)?.isDigit() != true) continue
+            if (rule.beforeName && (text.getOrNull(next)?.isUpperCase() != true || endsSentence(text, end))) continue
         } else if (text.getOrNull(end)?.isDigit() == true) continue
         visit(match, rule)
     }

@@ -104,14 +104,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ListItem
-import androidx.compose.material3.ListItemDefaults
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.material.icons.rounded.BookmarkAdd
-import androidx.compose.material.icons.rounded.Flag
-import androidx.compose.material.icons.rounded.BookmarkRemove
-import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FilledTonalIconButton
@@ -148,7 +140,6 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.Alignment
@@ -418,7 +409,6 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
     var autoFollowPausedByDrag by remember(uiState.document?.sourceLabel) { mutableStateOf(false) }
     var lastAutoFollowHandledAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf(-1) }
     var activeReadingLineMetrics by remember(uiState.document?.sourceLabel) { mutableStateOf<ActiveReadingLineMetrics?>(null) }
-    var pendingScrubAbsoluteIndex by remember(uiState.document?.sourceLabel) { mutableStateOf<Int?>(null) }
     // System Back: leave copy-text mode first, then return from a library or
     // settings screen to the open document (or to History when nothing is
     // open). Only the reader itself, or History with no document, falls
@@ -660,6 +650,16 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             }
     }
 
+    // Browsing a section is a visual jump, not a seek in the spoken document.
+    val jumpToSection: (Int) -> Unit = { blockIndex ->
+        autoFollowActive = false
+        autoFollowPausedByDrag = true
+        pendingCurrentJump = false
+        textSelectionMode = false
+        pendingDocumentJumpBlockIndex = blockIndex
+        currentScreen = "document"
+    }
+
     LaunchedEffect(listState, uiState.pendingBookmark, pendingDocumentJumpBlockIndex) {
         val document = readingDocument ?: return@LaunchedEffect
         val bookmark = uiState.pendingBookmark?.takeIf { it.sourceLabel == document.sourceLabel }
@@ -846,32 +846,12 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         }
     }
     val scrollToDocumentFraction: (Float) -> Unit = { fraction ->
-        uiState.document?.let { document ->
-            val body = document.bodyBlocks
-            if (body.isEmpty()) {
-                return@let
-            }
-            val clampedFraction = fraction.coerceIn(0f, 1f)
-            val targetBlockIndex = (clampedFraction * body.lastIndex.toFloat()).roundToInt()
-            val absoluteIndex = documentListPrefixCount(document) + targetBlockIndex
-            pendingScrubAbsoluteIndex = absoluteIndex
+        readingDocument?.let { document ->
+            autoFollowActive = false
+            autoFollowPausedByDrag = true
+            pendingCurrentJump = false
+            listState.scrubArticle(document, fraction)
         }
-    }
-
-    LaunchedEffect(showDocument, uiState.document?.sourceLabel) {
-        if (!showDocument) {
-            pendingScrubAbsoluteIndex = null
-            return@LaunchedEffect
-        }
-        var lastHandledAbsoluteIndex: Int? = null
-        snapshotFlow { pendingScrubAbsoluteIndex }
-            .collectLatest { absoluteIndex ->
-                if (absoluteIndex == null || absoluteIndex == lastHandledAbsoluteIndex) {
-                    return@collectLatest
-                }
-                lastHandledAbsoluteIndex = absoluteIndex
-                listState.scrollToItem(absoluteIndex, 0)
-            }
     }
 
     if (openLinkDialogOpen) {
@@ -1500,6 +1480,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
 
                 item {
                     ReaderSummaryPanel(
+                        onSectionSelected = jumpToSection,
                         warnings = warnings,
                         onRestore = { index -> viewModel.updateJunkReport(document, index, null) },
                         onRefreshArticle = viewModel::refreshOriginalArticle,
@@ -1640,6 +1621,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                     .groupBy { it.blockIndex }
                 item {
                     ReaderSummaryPanel(
+                        onSectionSelected = jumpToSection,
                         warnings = warnings,
                         onRestore = { index -> viewModel.updateJunkReport(document, index, null) },
                         onRefreshArticle = viewModel::refreshOriginalArticle,
@@ -1780,7 +1762,12 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
                                 onBookmarkIndicatorLongClick = viewModel::deleteBookmark,
                                 onClickOffset = if (canStartReadingHere) {
                                     { offset ->
-                                        ttsController.speakFromBlockOffset(document, index, offset)
+                                        val section = document.sectionTargetAt(index, offset)
+                                        if (section != null) {
+                                            jumpToSection(section)
+                                        } else {
+                                            ttsController.speakFromBlockOffset(document, index, offset)
+                                        }
                                     }
                                 } else {
                                     null
@@ -1844,8 +1831,8 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
             }
 
             if (showDocument) {
-                uiState.document
-                    ?.takeIf { !textSelectionMode && it.bodyBlocks.isNotEmpty() }
+                readingDocument
+                    ?.takeIf { it.bodyBlocks.isNotEmpty() }
                     ?.let { document ->
                     DocumentProgressRailHost(
                         listState = listState,
@@ -1890,7 +1877,7 @@ private fun ReaderScreen(viewModel: PdfReaderViewModel) {
         } else {
             null
         }
-        ReaderLongPressDialog(
+        ReaderTextMenu(
             word = target.word,
             link = target.link,
             anchor = target.anchor,
@@ -4934,6 +4921,13 @@ private fun looksLikePersonalName(text: String): Boolean {
     }
 }
 
+internal fun LazyListState.scrubArticle(document: ReaderDocument, fraction: Float) {
+    val last = document.bodyBlocks.lastIndex
+    if (last < 0) return
+    val block = (fraction.coerceIn(0f, 1f) * last).roundToInt()
+    requestScrollToItem(documentListPrefixCount(document) + block)
+}
+
 @Suppress("UNUSED_PARAMETER")
 internal fun documentListPrefixCount(document: ReaderDocument): Int {
     // PaperDetailsCard is always emitted before document text blocks.
@@ -5305,6 +5299,16 @@ private fun ReaderOptionsSection(
 
                     HorizontalDivider()
                     PlaybackSwitchSetting(
+                        R.string.options_quote_narration, R.string.options_quote_narration_detail,
+                        ttsController.quoteNarration, ttsController::updateQuoteNarration
+                    )
+                    HorizontalDivider()
+                    PlaybackSwitchSetting(
+                        R.string.options_smart_skipping, R.string.options_smart_skipping_detail,
+                        ttsController.smartSkipping, ttsController::updateSmartSkipping
+                    )
+                    HorizontalDivider()
+                    PlaybackSwitchSetting(
                         R.string.options_smart_rewind, R.string.options_smart_rewind_detail,
                         ttsController.smartRewind, ttsController::updateSmartRewind
                     )
@@ -5596,74 +5600,6 @@ private fun PronunciationEditDialog(
             }
         }
     )
-}
-
-// Long-press on reader text: bookmark the spot, or fix how the word under the
-// finger is pronounced. A menu (rather than an instant bookmark) also stops
-// accidental bookmarks while scrolling.
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun ReaderLongPressDialog(
-    word: String?,
-    link: ReaderMenuLink?,
-    anchor: IntOffset,
-    onOpenLink: (String) -> Unit,
-    hasBookmark: Boolean,
-    onToggleBookmark: () -> Unit,
-    onFixPronunciation: () -> Unit,
-    onReport: (() -> Unit)?,
-    onDismiss: () -> Unit
-) {
-    if (link != null) {
-        ReaderLinkMenu(link, anchor, word, hasBookmark, { onOpenLink(link.url) }, onToggleBookmark, onFixPronunciation, onReport, onDismiss)
-        return
-    }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(modifier = Modifier.padding(bottom = 24.dp)) {
-            if (word != null) {
-                Text(
-                    text = word,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.padding(start = 24.dp, end = 24.dp, bottom = 8.dp)
-                )
-            }
-            ListItem(
-                headlineContent = {
-                    Text(
-                        stringResource(
-                            if (hasBookmark) R.string.action_remove_bookmark_here else R.string.action_bookmark_here
-                        )
-                    )
-                },
-                leadingContent = {
-                    Icon(
-                        if (hasBookmark) Icons.Rounded.BookmarkRemove else Icons.Rounded.BookmarkAdd,
-                        contentDescription = null
-                    )
-                },
-                colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                modifier = Modifier.clickable(onClick = onToggleBookmark)
-            )
-            if (word != null) {
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.action_fix_pronunciation)) },
-                    supportingContent = { Text(stringResource(R.string.action_fix_pronunciation_detail, word)) },
-                    leadingContent = { Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null) },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable(onClick = onFixPronunciation)
-                )
-            }
-            if (onReport != null) {
-                ListItem(
-                    headlineContent = { Text(stringResource(R.string.report_junk)) },
-                    leadingContent = { Icon(Icons.Rounded.Flag, contentDescription = null) },
-                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    modifier = Modifier.clickable(onClick = onReport)
-                )
-            }
-        }
-    }
 }
 
 @Composable
@@ -6321,6 +6257,22 @@ private class PdfTtsController(context: android.content.Context) {
     var defaultEngineLabel by mutableStateOf<String?>(null)
         private set
 
+    var quoteNarration by mutableStateOf(speechSettingsRepository.quoteNarration())
+        private set
+
+    fun updateQuoteNarration(enabled: Boolean) {
+        speechSettingsRepository.saveQuoteNarration(enabled)
+        quoteNarration = enabled
+    }
+
+    var smartSkipping by mutableStateOf(speechSettingsRepository.smartSkipping())
+        private set
+
+    fun updateSmartSkipping(enabled: Boolean) {
+        speechSettingsRepository.saveSmartSkipping(enabled)
+        smartSkipping = enabled
+    }
+
     var smartRewind by mutableStateOf(speechSettingsRepository.smartRewind())
         private set
 
@@ -6470,10 +6422,11 @@ private class PdfTtsController(context: android.content.Context) {
         if (current.currentDocumentId == document.sourceLabel && current.documentRevision == document.revision &&
             current.hasSegments) return
 
-        if (current.currentDocumentId != null && (current.isSpeaking || current.isPlaying || current.waitingForSpeechEngine)) {
+        if (current.currentDocumentId != null && current.currentDocumentId != document.sourceLabel &&
+            (current.isSpeaking || current.isPlaying || current.waitingForSpeechEngine)) {
             ReaderPlaybackService.pause(appContext)
         }
-        ReaderPlaybackStore.loadDocument(document, positionRepository)
+        ReaderPlaybackStore.loadDocument(document, positionRepository, smartSkipping)
         // Opening a document is the strongest signal that play is imminent: bind the
         // TTS engine now so the play tap does not pay the cold-start.
         ReaderPlaybackService.warmUp(appContext)

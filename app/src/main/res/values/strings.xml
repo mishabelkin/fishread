@@ -36,6 +36,8 @@
     <string name="extraction_repeated">Repeated text detected</string>
     <string name="extraction_controls">Page controls may be mixed in</string>
     <string name="extraction_hint">Compare with the original or capture the fully loaded page again. Long-press unwanted text to report it.</string>
+    <string name="reader_contents">Contents</string>
+    <string name="reader_close_contents">Close contents</string>
     <string name="action_refresh_article">Refresh original article</string>
     <string name="message_article_refreshed">Article refreshed.</string>
     <string name="message_kept_longer_article">The new extract looks incomplete. Kept the longer saved article.</string>
@@ -69,6 +71,8 @@
     <string name="message_cleanup_model_cache_cleared">Cleared %1$d cached model file(s).</string>
     <string name="message_cleanup_model_cache_empty">The model cache is already empty.</string>
     <string name="message_summary_ready">Summary is ready.</string>
+    <string name="message_summary_not_saved">The article changed or is no longer saved. Generate a new summary.</string>
+    <string name="message_open_reader_to_play">Read aloud could not start in the background. Open Read! and tap Play.</string>
     <string name="message_nothing_readable_to_play">Nothing readable to play.</string>
 
     <string name="error_paste_url_first">Paste a PDF or article URL first.</string>
@@ -146,7 +150,7 @@
     <string name="label_copy_text_mode">Copy text mode</string>
     <string name="label_copy_text_mode_hint">Drag to select text.</string>
     <string name="action_open_web_link">Open link</string>
-    <string name="link_menu_pronounce_word">Fix pronunciation: “%1$s”</string>
+    <string name="reader_text_actions">Reading actions</string>
     <string name="label_document_ai_cleanup_title">AI cleanup</string>
     <string name="label_document_ai_cleanup_detail_status_applied">Applied to this document</string>
     <string name="label_document_ai_cleanup_detail_status_ready">Ready for this document</string>
@@ -387,6 +391,11 @@
     <string name="content_desc_resume_reading">Resume reading</string>
     <string name="accessibility_capture_collecting">Collecting text...</string>
     <string name="accessibility_capture_opened">Captured text opened in Read!.</string>
+    <string name="options_quote_narration">Quote-aware narration</string>
+    <string name="options_quote_narration_detail">Say “Quote” once, pause briefly and lower the pitch slightly.</string>
+    <string name="speech_quote">Quote</string>
+    <string name="options_smart_skipping">Smart skipping</string>
+    <string name="options_smart_skipping_detail">Skip contents lists, web addresses, footnote sections and bibliographies on the next play.</string>
     <string name="options_smart_rewind">Smart rewind</string>
     <string name="options_smart_rewind_detail">After 5 seconds, replay the sentence. After 2 hours, restart the paragraph.</string>
     <string name="options_queue_title">Continue with To read</string>
@@ -410,7 +419,6 @@
     <string name="action_bookmark_here">Bookmark here</string>
     <string name="action_remove_bookmark_here">Remove bookmark</string>
     <string name="action_fix_pronunciation">Fix pronunciation</string>
-    <string name="action_fix_pronunciation_detail">Change how “%1$s” is read aloud</string>
     <string name="action_back_to_previous_document">← %1$s</string>
     <string name="message_returned_to_document">Back to %1$s</string>
     <string name="label_previous_article">Previous article</string>

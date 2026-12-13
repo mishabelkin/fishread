@@ -72,6 +72,7 @@ internal fun ReaderSummaryPanel(
     isSpeakingSummary: Boolean,
     onToggleListenToSummary: () -> Unit,
     diagnostics: @Composable () -> Unit,
+    onSectionSelected: (Int) -> Unit,
     warnings: Set<ExtractionWarning> = emptySet(),
     onRestore: (Int) -> Unit = {}
 ) {
@@ -106,21 +107,8 @@ internal fun ReaderSummaryPanel(
     OutlinedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, colors.outlineVariant)) {
         Column {
-            Row(Modifier.fillMaxWidth().titlePanelWash(colors.surface)
-                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.Top) {
-                Column(Modifier.weight(1f).padding(top = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    link?.let { source ->
-                        val styles = TextLinkStyles(style = SpanStyle(color = colors.primary,
-                            textDecoration = TextDecoration.Underline))
-                        Text(buildAnnotatedString {
-                            withLink(LinkAnnotation.Url(source.url, styles)) { append(source.label) }
-                        }, style = MaterialTheme.typography.labelMedium)
-                    }
-                    Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge.copy(
-                        fontFamily = FontFamily.Serif, fontSize = 20.sp, lineHeight = 24.sp),
-                        maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
-                }
+            val hasContents = document.sections.isNotEmpty()
+            val titleActions: @Composable () -> Unit = {
                 if (link != null && document.kind == DocumentKind.WEB) {
                     IconButton(onClick = onRefreshArticle, enabled = !uiState.isLoading) {
                         Icon(Icons.Rounded.Refresh, stringResource(R.string.action_refresh_article),
@@ -131,6 +119,30 @@ internal fun ReaderSummaryPanel(
                     Icon(if (saved) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                         stringResource(if (saved) R.string.action_remove_from_to_read else R.string.action_add_to_to_read),
                         tint = if (saved) colors.primary else secondary, modifier = Modifier.size(20.dp))
+                }
+            }
+            Column(Modifier.fillMaxWidth().titlePanelWash(colors.surface)
+                .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = if (hasContents) 0.dp else 10.dp)) {
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f).padding(top = 4.dp, end = if (hasContents) 12.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        link?.let { source ->
+                            val styles = TextLinkStyles(style = SpanStyle(color = colors.primary,
+                                textDecoration = TextDecoration.Underline))
+                            Text(buildAnnotatedString {
+                                withLink(LinkAnnotation.Url(source.url, styles)) { append(source.label) }
+                            }, style = MaterialTheme.typography.labelMedium)
+                        }
+                        Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge.copy(
+                            fontFamily = FontFamily.Serif, fontSize = 20.sp, lineHeight = 24.sp),
+                            maxLines = if (expanded) Int.MAX_VALUE else 3, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (!hasContents) titleActions()
+                }
+                if (hasContents) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { ReaderContentsButton(document, onSectionSelected) }
+                        titleActions()
+                    }
                 }
             }
             ArticleQualityRow(document, warnings, onRestore,

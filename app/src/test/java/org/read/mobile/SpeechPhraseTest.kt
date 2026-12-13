@@ -11,7 +11,9 @@ class SpeechPhraseTest {
     private fun segments(text: String) =
         buildSpeechSegments(listOf(ReaderBlock(ReaderBlockType.Paragraph, text)))
 
-    private fun spoken(text: String) = segments(text).map { buildSpeechPlaybackPlan(it.text).spokenText }
+    private fun spoken(text: String, smartSkipping: Boolean = true) =
+        buildSpeechSegments(listOf(ReaderBlock(ReaderBlockType.Paragraph, text)), smartSkipping = smartSkipping)
+            .map { buildSpeechPlaybackPlan(it.text).spokenText }
 
     @Test fun capturedInitialsHaveConsistentSpeechSelectionAndOffsets() {
         for (token in listOf("AI", "A.I", "A.I.", "A. I.", "A.\u00a0I.", "a. i.", "A.\u202fI.")) {
@@ -28,7 +30,9 @@ class SpeechPhraseTest {
         assertEquals(listOf("The United States uses eff bee eye reports."), spoken("The U. S. uses F. B. I. reports."))
         assertEquals(listOf("Use ay eye?", "Yes."), spoken("Use A. I.? Yes."))
         assertEquals(listOf("Plan A.", "I agree."), spoken("Plan A. I agree."))
-        assertEquals(listOf("Visit https://a.i/example and ai.org."), spoken("Visit https://a.i/example and ai.org."))
+        val visit = "Visit https://a.i/example and ai.org."
+        assertEquals(listOf(visit), spoken(visit, smartSkipping = false))
+        assertEquals(listOf("Visit a dot i and ai.org."), spoken(visit))
     }
 
     @Test fun oneUserRuleCoversDottedSpacedAndPlainAiInBodyAndSummary() {
@@ -70,7 +74,8 @@ class SpeechPhraseTest {
     @Test fun dottedRulesDoNotMatchPartsOfDomainsOrLongerInitialisms() {
         UserPronunciationRules.set(listOf(PronunciationRule("a.i", "artificial intelligence")))
         val original = "Visit a.i.example or https://a.i/path for version 2.1."
-        assertEquals(listOf(original), spoken(original))
+        assertEquals(listOf(original), spoken(original, smartSkipping = false))
+        assertEquals(listOf("Visit a.i.example or a dot i for version 2.1."), spoken(original))
         assertEquals(listOf("The ex ay eye team."), spoken("The x.a.i. team."))
     }
 
@@ -103,6 +108,16 @@ class SpeechPhraseTest {
         assertEquals(listOf("They crowned George V.", "The ceremony ended."),
             spoken("They crowned George V. The ceremony ended."))
         assertEquals(listOf("No.", "That is incorrect."), spoken("No. That is incorrect."))
+    }
+
+    @Test fun titlesNeedANameAndNumberedLabelsAreNotPeople() {
+        for (sentence in listOf("She worked as a sales rep.", "It was next gen.", "He called his old prof.")) {
+            assertEquals(listOf(sentence, "Then she quit."), spoken("$sentence Then she quit."))
+        }
+        assertEquals(listOf("Representative Lee met General Smith and Professor Jones."),
+            spoken("Rep. Lee met Gen. Smith and Prof. Jones."))
+        assertEquals(listOf("World War I.", "Germany invaded Belgium."), spoken("World War I. Germany invaded Belgium."))
+        assertEquals(listOf("Try Plan B.", "Tomorrow is too late."), spoken("Try Plan B. Tomorrow is too late."))
     }
 
     @Test fun wholePhraseOverridesComponentsEvenAcrossAnUnrecognizedPeriodAndNonbreakingSpace() {
@@ -142,9 +157,9 @@ class SpeechPhraseTest {
         ReaderPlaybackStore.setCurrentSegmentIndex(2)
         ReaderPlaybackStore.markRange(5, 9)
         UserPronunciationRules.set(listOf(PronunciationRule("proj. delta", "project delta")))
-        ReaderPlaybackStore.refreshPronunciationBoundaries()
+        ReaderPlaybackStore.refreshSpeechPlan(smartSkipping = true)
         assertEquals(2, ReaderPlaybackStore.segmentCount())
         assertEquals("news follows.", ReaderPlaybackStore.currentPlaybackText())
-        assertEquals("We saw project delta.", buildSpeechPlaybackPlan(ReaderPlaybackStore.playbackTextForSegment(0)!!).spokenText)
+        assertEquals("We saw project delta.", buildSpeechPlaybackPlan(ReaderPlaybackStore.segmentAt(0)!!.text).spokenText)
     }
 }

@@ -431,9 +431,8 @@ internal fun cleanupExtractedWebBlocksForHeuristics(
         sourceLabel = sourceLabel,
         asReaderBlock = { it },
         mergeIntoPrevious = { previous, merged, incoming ->
-            ReaderBlock(previous.type, merged, resolveReaderLinks(merged, previous.linkEvidence() + incoming.linkEvidence()))
+            previous.copy(text = merged, links = resolveReaderLinks(merged, previous.linkEvidence() + incoming.linkEvidence()))
         },
-        replacePrevious = { previous, text, incoming -> incoming.withText(previous.type, text) },
         rebuild = { incoming, type, text -> incoming.withText(type, text) }
     )
 }
@@ -447,7 +446,6 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
     sourceLabel: String?,
     asReaderBlock: (T) -> ReaderBlock,
     mergeIntoPrevious: (previous: T, mergedText: String, incoming: T) -> T,
-    replacePrevious: (previous: T, text: String, incoming: T) -> T,
     rebuild: (incoming: T, type: ReaderBlockType, text: String) -> T
 ): List<T> {
     if (blocks.isEmpty()) {
@@ -463,12 +461,10 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
     }
 
     val cleaned = mutableListOf<T>()
-    // Full-text dedupe keys are cached per kept block: recomputing them for every
-    // (kept, incoming) pair made this loop quadratic in regex passes (~1s per
-    // 300-block article, ~10s at 1000 blocks in benchmarks).
-    val cleanedFullKeys = mutableListOf<String>()
-    val cleanedTypes = mutableListOf<ReaderBlockType>()
-    val seen = linkedSetOf<String>()
+    // Restrict partial matches to neighboring previews. A later paragraph can
+    // quote an earlier sentence verbatim and still introduce new text and links.
+    val seen = hashSetOf<Pair<ReaderBlockType, String>>()
+    var previousKey = ""
     var startedContent = false
     var stoppedContent = false
 
@@ -554,39 +550,28 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
             continue
         }
 
-        val fullCandidateKey = dedupeKey
+        // A linked contents entry and its destination heading are not duplicates.
+        if (!seen.add(normalizedType to dedupeKey)) continue
 
         val previous = cleaned.lastOrNull()
         val previousReaderBlock = previous?.let(asReaderBlock)
         if (
-            previous != null &&
-            previousReaderBlock?.type == ReaderBlockType.Paragraph &&
-            normalizedType == ReaderBlockType.Paragraph &&
-            shouldMergeWebParagraphs(previousReaderBlock.text, normalizedText)
+            previous != null && previousReaderBlock?.type == ReaderBlockType.Paragraph &&
+            normalizedType == ReaderBlockType.Paragraph && previousReaderBlock.isQuote == readerBlock.isQuote
         ) {
-            val mergedText = mergeWebParagraphText(previousReaderBlock.text, normalizedText)
-            cleaned[cleaned.lastIndex] = mergeIntoPrevious(previous, mergedText, block)
-            cleanedFullKeys[cleanedFullKeys.lastIndex] = normalizeWebDedupeKeyForHeuristics(mergedText)
-            startedContent = true
-            continue
-        }
-
-        if (
-            previous != null &&
-            shouldReplacePreviousDuplicateWebBlock(previousReaderBlock, normalizedText, normalizedType)
-        ) {
-            cleaned[cleaned.lastIndex] = replacePrevious(previous, normalizedText, block)
-            cleanedFullKeys[cleanedFullKeys.lastIndex] = fullCandidateKey
-            startedContent = true
-            continue
-        }
-
-        if (isDuplicateOfKeptWebBlock(cleanedFullKeys, cleanedTypes, fullCandidateKey, normalizedType)) {
-            continue
-        }
-
-        if (!seen.add(dedupeKey)) {
-            continue
+            val mergedText = when {
+                previousKey.length >= 40 && dedupeKey.startsWith(previousKey) -> normalizedText
+                dedupeKey.length >= 40 && previousKey.startsWith(dedupeKey) -> continue
+                shouldMergeWebParagraphs(previousReaderBlock.text, normalizedText) ->
+                    mergeWebParagraphText(previousReaderBlock.text, normalizedText)
+                else -> null
+            }
+            if (mergedText != null) {
+                cleaned[cleaned.lastIndex] = mergeIntoPrevious(previous, mergedText, block)
+                previousKey = normalizeWebDedupeKeyForHeuristics(mergedText)
+                seen.add(normalizedType to previousKey)
+                continue
+            }
         }
 
         cleaned += rebuild(
@@ -594,41 +579,11 @@ private fun <T> cleanupWebBlocksForHeuristicsShared(
             normalizedType,
             if (normalizedType == ReaderBlockType.Heading) normalizedText.removeSuffix(":") else normalizedText
         )
-        cleanedFullKeys += fullCandidateKey
-        cleanedTypes += normalizedType
+        previousKey = dedupeKey
         startedContent = true
     }
 
     return cleaned
-}
-
-private fun isDuplicateOfKeptWebBlock(
-    keptKeys: List<String>,
-    keptTypes: List<ReaderBlockType>,
-    candidateKey: String,
-    candidateType: ReaderBlockType
-): Boolean {
-    if (candidateKey.isBlank()) {
-        return true
-    }
-
-    for (index in keptKeys.indices) {
-        if (keptTypes[index] != candidateType) {
-            continue
-        }
-        val existingKey = keptKeys[index]
-        if (existingKey.isBlank()) {
-            continue
-        }
-        if (
-            existingKey == candidateKey ||
-            (existingKey.contains(candidateKey) && candidateKey.length >= 40) ||
-            (candidateKey.contains(existingKey) && existingKey.length >= 40)
-        ) {
-            return true
-        }
-    }
-    return false
 }
 
 private fun stripInlineWebBoilerplateFragments(text: String, sourceLabel: String? = null): String {
@@ -821,19 +776,8 @@ private fun cleanupExtractedWebDebugBlocksForHeuristics(
                 links = mergeWebDebugLinks(previous.links, incoming.links)
             )
         },
-        replacePrevious = { previous, text, incoming ->
-            WebExtractionDebugBlock(
-                type = previous.type,
-                text = text,
-                links = dedupeWebDebugLinks(incoming.links)
-            )
-        },
         rebuild = { incoming, type, text ->
-            WebExtractionDebugBlock(
-                type = type,
-                text = text,
-                links = dedupeWebDebugLinks(incoming.links)
-            )
+            incoming.copy(type = type, text = text, links = dedupeWebDebugLinks(incoming.links))
         }
     )
 }
@@ -894,7 +838,7 @@ private fun debugBlocksFromReaderBlocks(blocks: List<ReaderBlock>): List<WebExtr
         WebExtractionDebugBlock(block.type, block.text, block.links.map { link ->
             val e = evidenceAt(block.text, link.start, link.end, link.url)
             WebExtractionDebugLink(e.label, e.url, e.before, e.after)
-        })
+        }, isQuote = block.isQuote)
     }
 }
 
@@ -1172,8 +1116,7 @@ private fun looksLikeWebBoilerplateTextForHeuristics(
         return true
     }
 
-    val endsLikeSentence = normalized.endsWith(".") || normalized.endsWith("!") ||
-        normalized.endsWith("?") || normalized.endsWith("”") || normalized.endsWith("\"")
+    val endsLikeSentence = endsLikeWebSentence(normalized)
 
     // Labels that are chrome only when they are (nearly) the entire block.
     val standaloneLabels = listOf(
@@ -1204,7 +1147,6 @@ private fun looksLikeWebBoilerplateTextForHeuristics(
         "share on",
         "share via",
         "copy link",
-        "cookie policy",
         "all rights reserved",
         "follow on",
         "leave a comment",
@@ -1223,6 +1165,7 @@ private fun looksLikeWebBoilerplateTextForHeuristics(
     // "Read more than one study before deciding." intact.
     if (!endsLikeSentence && normalized.length <= 80) {
         val shortChromeStarts = listOf(
+            "cookie policy",
             "subscribe",
             "sign up",
             "newsletter",
@@ -1404,26 +1347,6 @@ private fun mergeWebParagraphText(first: String, second: String): String {
         left.endsWith("-") -> left.dropLast(1) + right
         else -> "$left $right"
     }.replace(Regex("""\s+"""), " ").trim()
-}
-
-private fun shouldReplacePreviousDuplicateWebBlock(
-    previous: ReaderBlock?,
-    candidateText: String,
-    candidateType: ReaderBlockType
-): Boolean {
-    if (previous == null || previous.type != candidateType) {
-        return false
-    }
-
-    val previousKey = normalizeWebDedupeKeyForHeuristics(previous.text)
-    val candidateKey = normalizeWebDedupeKeyForHeuristics(candidateText)
-    if (previousKey.isBlank() || candidateKey.isBlank()) {
-        return false
-    }
-
-    return candidateKey.length > previousKey.length &&
-        candidateKey.contains(previousKey) &&
-        previousKey.length >= 40
 }
 
 private val WEB_MEDIA_CREDIT_MARKER_REGEX =
@@ -1712,7 +1635,7 @@ private fun looksLikeWebFooterTailLine(text: String): Boolean {
     }
     // Footer menus are label runs. A sentence that merely mentions "contact us"
     // or "privacy policy and terms of service" is prose.
-    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+    if (endsLikeWebSentence(normalized)) {
         return false
     }
     val footerPrefixes = listOf(
@@ -1802,7 +1725,7 @@ private fun looksLikeSiteInfoLine(text: String): Boolean {
         return true
     }
     // Site-info rows are label runs; a sentence naming two of these is prose.
-    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+    if (endsLikeWebSentence(normalized)) {
         return false
     }
 
@@ -1937,12 +1860,13 @@ internal data class WebExtractionDebugLink(
 internal data class WebExtractionDebugBlock(
     val type: ReaderBlockType,
     val text: String,
-    val links: List<WebExtractionDebugLink> = emptyList()
+    val links: List<WebExtractionDebugLink> = emptyList(),
+    val isQuote: Boolean = false
 ) {
-    fun textOnly() = ReaderBlock(type, text)
+    fun textOnly() = ReaderBlock(type, text, isQuote = isQuote)
     fun toReaderBlock(): ReaderBlock = ReaderBlock(type, text, resolveReaderLinks(text, links.map {
         LinkEvidence(it.label, it.href, it.before, it.after)
-    }))
+    }), isQuote = isQuote)
 }
 
 internal data class WebExtractionDebugStrategy(
@@ -2830,7 +2754,8 @@ class ReaderDocumentLoader(
             headingCount = finalBlocks.count { it.type == ReaderBlockType.Heading },
             metadataBlocks = metadataBlocks,
             footnoteBlocks = emptyList(),
-            blocks = finalBlocks
+            blocks = finalBlocks,
+            hasStructuredPostBody = chosenStrategy == "substack"
         )
     }
 
@@ -2952,7 +2877,7 @@ class ReaderDocumentLoader(
 
     private fun extractSubstackDomDebugBlocks(container: Element): List<WebExtractionDebugBlock> {
         val blocks = mutableListOf<WebExtractionDebugBlock>()
-        val seen = linkedSetOf<String>()
+        val seen = linkedSetOf<Pair<ReaderBlockType, String>>()
 
         fun appendBlock(element: Element) {
             val tagName = element.tagName().lowercase(Locale.US)
@@ -2961,17 +2886,17 @@ class ReaderDocumentLoader(
                 return
             }
 
+            val blockType = if (tagName.startsWith("h")) ReaderBlockType.Heading else ReaderBlockType.Paragraph
             val dedupeKey = normalizeHistoryToken(text)
-            if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
+            if (dedupeKey.isBlank() || !seen.add(blockType to dedupeKey)) {
                 return
             }
-
-            val blockType = if (tagName.startsWith("h")) ReaderBlockType.Heading else ReaderBlockType.Paragraph
             val normalizedText = if (blockType == ReaderBlockType.Heading) text.removeSuffix(":") else text
             blocks += WebExtractionDebugBlock(
                 type = blockType,
                 text = normalizedText,
-                links = extractWebDebugLinks(element)
+                links = extractWebDebugLinks(element),
+                isQuote = element.closest("blockquote") != null
             )
         }
 
@@ -2988,7 +2913,14 @@ class ReaderDocumentLoader(
                     return@forEach
                 }
                 when (childTag) {
-                    "p", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6" -> appendBlock(child)
+                    "blockquote" -> {
+                        // Preserve each quoted paragraph, including links and nested
+                        // lists. Mixed inline/block quotes need the entire text once.
+                        if (child.ownText().isBlank() && child.children().all {
+                                it.tagName() in setOf("p", "blockquote", "ol", "ul", "div", "figure")
+                            }) appendChildren(child) else appendBlock(child)
+                    }
+                    "p", "pre", "h1", "h2", "h3", "h4", "h5", "h6" -> appendBlock(child)
                     "ul", "ol" -> child.children()
                         .filter { it.tagName().equals("li", ignoreCase = true) }
                         .forEach(::appendBlock)
@@ -3015,7 +2947,7 @@ class ReaderDocumentLoader(
 
     private fun extractWebDebugBlocksFromContainer(container: Element): MutableList<WebExtractionDebugBlock> {
         val blocks = mutableListOf<WebExtractionDebugBlock>()
-        val seen = linkedSetOf<String>()
+        val seen = linkedSetOf<Pair<ReaderBlockType, String>>()
         val candidateElements = selectWebContentElements(container)
         candidateElements.forEach { element ->
             if (element.parents().any { it !== container && looksLikeNoisyWebContainer(it) }) {
@@ -3028,12 +2960,11 @@ class ReaderDocumentLoader(
                 return@forEach
             }
 
+            val blockType = if (tagName.startsWith("h")) ReaderBlockType.Heading else ReaderBlockType.Paragraph
             val dedupeKey = normalizeHistoryToken(text)
-            if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
+            if (dedupeKey.isBlank() || !seen.add(blockType to dedupeKey)) {
                 return@forEach
             }
-
-            val blockType = if (tagName.startsWith("h")) ReaderBlockType.Heading else ReaderBlockType.Paragraph
             val normalizedText = if (blockType == ReaderBlockType.Heading) {
                 text.removeSuffix(":")
             } else {
@@ -3042,7 +2973,8 @@ class ReaderDocumentLoader(
             blocks += WebExtractionDebugBlock(
                 type = blockType,
                 text = normalizedText,
-                links = extractWebDebugLinks(element)
+                links = extractWebDebugLinks(element),
+                isQuote = element.closest("blockquote") != null
             )
         }
         return blocks
@@ -3183,7 +3115,7 @@ class ReaderDocumentLoader(
 
         val host = runCatching { Uri.parse(sourceLabel).host.orEmpty().lowercase(Locale.US) }.getOrDefault("")
         val blocks = mutableListOf<WebExtractionDebugBlock>()
-        val seen = linkedSetOf<String>()
+        val seen = linkedSetOf<Pair<ReaderBlockType, String>>()
         var started = false
 
         selectWebContentElements(body).forEach { element ->
@@ -3211,20 +3143,20 @@ class ReaderDocumentLoader(
                 return@forEach
             }
 
-            if (!isUsableWebBlockText(text, tagName) && !tagName.startsWith("h")) {
-                return@forEach
-            }
-
-            val dedupeKey = normalizeHistoryToken(text)
-            if (dedupeKey.isBlank() || !seen.add(dedupeKey)) {
+            if (!isUsableWebBlockText(text, tagName, element) && !tagName.startsWith("h")) {
                 return@forEach
             }
 
             val blockType = if (tagName.startsWith("h")) ReaderBlockType.Heading else ReaderBlockType.Paragraph
+            val dedupeKey = normalizeHistoryToken(text)
+            if (dedupeKey.isBlank() || !seen.add(blockType to dedupeKey)) {
+                return@forEach
+            }
             blocks += WebExtractionDebugBlock(
                 type = blockType,
                 text = if (blockType == ReaderBlockType.Heading) text.removeSuffix(":") else text,
-                links = extractWebDebugLinks(element)
+                links = extractWebDebugLinks(element),
+                isQuote = element.closest("blockquote") != null
             )
         }
 
@@ -3434,18 +3366,10 @@ class ReaderDocumentLoader(
     private fun selectWebContentElements(container: Element): List<Element> {
         val selected = linkedSetOf<Element>()
         container.select("h1, h2, h3, h4, p, li, blockquote, pre, div").forEach { element ->
-            val tagName = element.tagName().lowercase(Locale.US)
-            val parentTag = element.parent()?.tagName()?.lowercase(Locale.US)
-            val keep = when (tagName) {
-                "li" -> true
-                "blockquote" -> true
-                "pre" -> true
-                "div" -> isParagraphLikeWebDiv(element)
-                else -> parentTag !in setOf("blockquote", "li")
-            }
-            if (keep) {
-                selected += element
-            }
+            // Jsoup returns descendants in order. An accepted block already owns
+            // its complete subtree, including nested lists, quotations and links.
+            if (element.parents().any { it in selected }) return@forEach
+            if (element.tagName() != "div" || isParagraphLikeWebDiv(element)) selected += element
         }
         return selected.toList()
     }
@@ -3699,14 +3623,6 @@ class ReaderDocumentLoader(
     private fun normalizeWebElementText(element: Element): String {
         val source = sanitizeWebExtractionElement(element)
         val normalized = when (source.tagName().lowercase(Locale.US)) {
-            "blockquote" -> {
-                source.select("p")
-                    .map { paragraph -> normalizeWebBlockText(paragraph.text()) }
-                    .filter { it.isNotBlank() }
-                    .joinToString("\n\n")
-                    .ifBlank { normalizeWebBlockText(source.text()) }
-            }
-
             "pre" -> {
                 source.textNodes()
                     .joinToString("\n") { it.text() }
@@ -3761,8 +3677,10 @@ class ReaderDocumentLoader(
         // only applies to unpunctuated label-like text. Junk that does end in
         // punctuation is still handled by the chrome classifier later.
         val singleWordSentence = wordCount == 1 && isSingleWordArticleSentence(text)
+        val introducesContent = normalizedTag == "p" && text.endsWith(':') && wordCount >= 2
         if (text.length < 45 && wordCount < 8 && !singleWordSentence && !(wordCount >= 2 && endsLikeWebSentence(text)) &&
-            !isLinkedEditorialFragment(element, text)) {
+            !(normalizedTag == "p" && hasUncasedProse(text)) && !introducesContent &&
+            element?.closest("blockquote") == null && !isLinkedEditorialFragment(element, text)) {
             return false
         }
 
@@ -3777,7 +3695,11 @@ class ReaderDocumentLoader(
             return false
         }
 
-        if (!singleWordSentence && text.count { it.isLetterOrDigit() }.toDouble() / text.length.toDouble() < 0.55) {
+        val textLength = text.count {
+            it.isLetterOrDigit() || it.category == CharCategory.NON_SPACING_MARK ||
+                it.category == CharCategory.COMBINING_SPACING_MARK
+        }
+        if (!singleWordSentence && textLength.toDouble() / text.length < 0.55) {
             return false
         }
 
@@ -3801,8 +3723,11 @@ class ReaderDocumentLoader(
     // Bypass only the length floor, not the widget / caption / footer checks.
     private fun isLinkedEditorialFragment(element: Element?, text: String): Boolean {
         if (element == null || element.tagName() !in setOf("p", "li", "blockquote")) return false
-        val label = element.selectFirst("a[href]")?.text()?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val anchor = element.selectFirst("a[href]") ?: return false
+        val label = anchor.text().trim().takeIf { it.isNotEmpty() } ?: return false
         if (!text.contains(label)) return false
+        if (element.tagName() == "li" && (anchor.attr("href").startsWith("#") ||
+                isPostSectionUrl(anchor.absUrl("href"), element.baseUri()))) return true
         return text.endsWith(':') || element.closest("blockquote") != null ||
             element.nextElementSibling()?.tagName() == "blockquote"
     }
@@ -4073,16 +3998,18 @@ private fun looksLikeCapturedTextMetadata(text: String): Boolean {
     }
 
     val lower = normalized.lowercase(Locale.US)
-    if (lower.startsWith("abstract") || lower.startsWith("introduction")) {
+    // Byline and affiliation hints are weak: an opening sentence can mention
+    // an author or a school or say the results were checked by another team.
+    if (endsLikeWebSentence(normalized) || lower.startsWith("abstract") || lower.startsWith("introduction")) {
         return false
     }
 
     val metadataMarkers = listOf(
         "@", "university", "department", "institute", "college", "laboratory",
-        "school", "correspondence", "affiliation", "author", "authors", "by "
+        "school", "correspondence", "affiliation", "author", "authors"
     )
 
-    if (metadataMarkers.any { lower.contains(it) } || CAPTURED_LAB_WORD.containsMatchIn(lower)) {
+    if (lower.startsWith("by ") || metadataMarkers.any { lower.contains(it) } || CAPTURED_LAB_WORD.containsMatchIn(lower)) {
         return true
     }
 

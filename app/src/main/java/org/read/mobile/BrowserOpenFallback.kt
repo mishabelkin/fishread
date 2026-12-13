@@ -1,5 +1,19 @@
 package org.read.mobile
 
+import java.net.URI
+
+// A browser can expose thousands of characters of a newsletter while omitting
+// most blockquotes and the rest of a long post. Size cannot certify completeness.
+internal fun isSubstackPostUrl(url: String): Boolean {
+    val uri = runCatching { URI(url) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase() ?: return false
+    if (!uri.path.orEmpty().startsWith("/p/")) return false
+    if (host == "substack.com" || host.endsWith(".substack.com")) return true
+    // Substack email links on custom publication domains carry both IDs.
+    val keys = uri.rawQuery?.split('&')?.map { it.substringBefore('=') } ?: return false
+    return "publication_id" in keys && "post_id" in keys
+}
+
 data class BrowserOpenFallbackCapture(
     val text: String,
     val title: String?,
@@ -186,6 +200,11 @@ internal fun shouldPreferBrowserFallbackDocument(
     val contentLength = remoteDocument.displayBlocks
         .filter { it.type == ReaderBlockType.Paragraph || it.type == ReaderBlockType.Heading }
         .sumOf { it.text.length }
+
+    // A subscriber's rendered copy can be longer than a public preview even
+    // when the preview itself is too long to trigger the ordinary stub checks.
+    if (isSubstackPostUrl(fallback.sourceLabel) &&
+        fallback.text.length > contentLength * 1.5 && fallback.text.length > contentLength + 500) return true
 
     // The remote fetch loses to the rendered-page capture when it produced a
     // first-screen-sized stub or a login/paywall interstitial (NYT serves

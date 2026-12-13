@@ -3,12 +3,15 @@ package org.read.mobile
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.Looper
+import android.view.MotionEvent
+import android.view.ViewGroup.LayoutParams
 import android.view.View.MeasureSpec
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -27,6 +30,40 @@ import java.util.concurrent.TimeUnit
 class SummaryPanelRenderTest {
     private data class Preview(val name: String, val expanded: Boolean = false, val fontScale: Float = 1f, val dark: Boolean = false)
 
+    @Test fun scrollableContentsSelectsTheBlockNotTheRowNumber() {
+        val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
+        try {
+            val sections = (1..25).map { ReaderSection(it * 7, "Section $it") }
+            val view = ComposeView(controller.get())
+            controller.get().setContentView(view, LayoutParams(304, LayoutParams.WRAP_CONTENT))
+            var selected: Int? = null
+            view.setContent {
+                LocalPdfReaderTheme(darkTheme = false) {
+                    ReaderContentsList(sections, onDismiss = { error("Unexpected dismissal") }) { selected = it }
+                }
+            }
+            val main = shadowOf(Looper.getMainLooper())
+            main.idleFor(100, TimeUnit.MILLISECONDS)
+            assertEquals(520, view.height)
+            val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+            view.draw(Canvas(bitmap))
+            val file = File("build/reports/summary-panel/sections.png")
+            file.parentFile?.mkdirs()
+            file.outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+
+            // Below the 56dp header, in the center of the second 50dp row.
+            val down = android.os.SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, android.os.SystemClock.uptimeMillis(), action, 100f, 131f, 0)
+                try { view.dispatchTouchEvent(event) } finally { event.recycle() }
+                main.idleFor(50, TimeUnit.MILLISECONDS)
+            }
+            assertEquals(14, selected)
+        } finally {
+            controller.pause().stop().destroy()
+        }
+    }
+
     @Test fun renderPhoneWidthCollapsedAndExpanded() {
         val model = InstalledCleanupModelInfo("gemma-3n-E2B-it-int4.litertlm", "gemma-3n-E2B-it-int4.litertlm",
             "content://models/gemma", sizeBytes = 1024, lastModified = 1)
@@ -37,9 +74,15 @@ class SummaryPanelRenderTest {
         val controller = Robolectric.buildActivity(ComponentActivity::class.java).setup()
         try {
             for ((name, expanded, fontScale, dark) in listOf(Preview("collapsed"), Preview("expanded", expanded = true),
-                Preview("large-text", fontScale = 1.7f), Preview("dark", dark = true), Preview("warning"))) {
-                val doc = if (expanded) base.copy(summary = ReaderSummary(model.modelId, 1, "CPU", 12400, "source",
-                    "Key points\n- Chip makers are moving closer to their customers.\n- Shorter routes reduce delays.")) else base
+                Preview("large-text", fontScale = 1.7f), Preview("dark", dark = true), Preview("warning"),
+                Preview("contents"), Preview("contents-large", fontScale = 1.6f, dark = true))) {
+                val doc = when {
+                    expanded -> base.copy(summary = ReaderSummary(model.modelId, 1, "CPU", 12400, "source",
+                        "Key points\n- Chip makers are moving closer to their customers.\n- Shorter routes reduce delays."))
+                    name.startsWith("contents") -> base.copy(blocks = base.blocks +
+                        ReaderBlock(ReaderBlockType.Heading, "First steps"))
+                    else -> base
+                }
                 val view = ComposeView(controller.get())
                 controller.get().setContentView(view)
                 view.setContent {
@@ -47,6 +90,7 @@ class SummaryPanelRenderTest {
                         LocalPdfReaderTheme(darkTheme = dark) {
                             ReaderSummaryPanel(doc, PdfReaderUiState(), listOf(model), model.modelId, expanded,
                                 {}, false, {}, {}, {}, {}, false, {}, {},
+                                onSectionSelected = {},
                                 warnings = if (name == "warning") setOf(ExtractionWarning.Incomplete) else emptySet())
                         }
                     }
@@ -56,7 +100,7 @@ class SummaryPanelRenderTest {
                     MeasureSpec.makeMeasureSpec(800, MeasureSpec.AT_MOST))
                 view.layout(0, 0, 336, view.measuredHeight)
                 assertTrue("Unexpected panel height: " + view.height,
-                    view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else if (name == "warning") 230 else 180))
+                    view.height in 72..(if (expanded) 720 else if (fontScale > 1) 300 else if (name == "warning" || name == "contents") 230 else 180))
                 val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
                 view.draw(Canvas(bitmap))
                 if (!expanded) {

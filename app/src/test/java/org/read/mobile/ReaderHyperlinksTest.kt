@@ -1,5 +1,9 @@
 package org.read.mobile
 
+import android.content.Intent
+import android.os.Looper
+import java.util.concurrent.TimeUnit
+import org.robolectric.Robolectric
 import android.app.Application
 import android.graphics.Rect
 import android.text.SpannableString
@@ -19,6 +23,108 @@ import org.robolectric.annotation.Config
 class ReaderHyperlinksTest {
     private val app: Application get() = RuntimeEnvironment.getApplication()
     private val url = "https://example.org/research/notes"
+
+    @Test fun floatingFishRoutesLongNewsletterThroughHtmlWithTheScreenAsBackup() {
+        val source = "https://letters.substack.com/p/field-notes?utm_source=post-email-title"
+        val root = node("", 0)
+        shadowOf(root).addChild(node(source, 10).apply {
+            viewIdResourceName = "com.android.chrome:id/url_bar"
+            className = "android.widget.EditText"
+        })
+        for (i in 1..28) {
+            val line = "At station $i the observers recorded the following results. " +
+                "They found that the water was deeper on the north side of the lake. ".repeat(4)
+            shadowOf(root).addChild(node(line, 140 * i))
+        }
+        val service = Robolectric.buildService(ReadAccessibilityService::class.java).create().get()
+        try {
+            service.captureActiveWindowIntoRead(CaptureMode.PLAY_NOW, root)
+            shadowOf(Looper.getMainLooper()).idleFor(2, TimeUnit.SECONDS)
+            val intent = shadowOf(app).nextStartedActivity
+            assertEquals(Intent.ACTION_VIEW, intent.action)
+            assertEquals(source, intent.dataString)
+            assertTrue(intent.getBooleanExtra(ReaderAccessibilityIntents.EXTRA_AUTO_PLAY, false))
+            val backup = intent.getStringExtra(ReaderAccessibilityIntents.EXTRA_URL_FALLBACK_CAPTURED_TEXT).orEmpty()
+            assertTrue("Backup chars: " + backup.length, backup.length > 6_000)
+            assertTrue(backup.contains("station 28"))
+        } finally {
+            service.onDestroy()
+        }
+    }
+
+    @Test fun quotedParagraphsAndBothSidesOfTheContentsLinksSurviveTheCache() {
+        val html = """
+            <article><h1>River report</h1><div class="body markup">
+            <p>We compared the river survey with the earlier records from two other counties.</p>
+            <h4 class="header-anchor-post">Table of Contents</h4>
+            <ol><li><p><a href="/i/123/methods">Methods.</a></p></li>
+            <li><p><a href="#results">Results</a></p></li></ol>
+            <h4 class="header-anchor-post">Methods</h4>
+            <p>Their assessment:</p>
+            <blockquote><p><a href="/authors/lee">Lee</a>: We measured both sites.</p>
+            <ol><li><p>Result: 6</p></li></ol><p>The final score was independently verified.</p></blockquote>
+            <h4 id="results">Results</h4>
+            <blockquote>In summary: <p>The rise in water level was confirmed.</p></blockquote>
+            <p>The last measurement was taken in early spring, before the ice melted.</p></div></article>
+        """.trimIndent()
+        val source = "https://letters.substack.com/p/rivers"
+        val repo = ReaderStorageRepository(app)
+        repo.saveDocumentCache(ReaderDocumentLoader(app).loadFromHtml(html, source))
+        val saved = requireNotNull(repo.loadUsableCachedDocumentForSource(source))
+        val blocks = saved.displayBlocks
+        assertEquals(listOf("Methods", "Results"), saved.sections.map { it.title })
+        for (label in listOf("Methods", "Results")) {
+            val entry = blocks.indexOfFirst { it.text.removeSuffix(".") == label && it.links.isNotEmpty() }
+            val target = blocks.indexOfFirst { it.text == label && it.type == ReaderBlockType.Heading }
+            assertTrue("$label: " + blocks.map { it.text }, entry >= 0 && target > entry)
+            assertEquals(target, saved.sectionTargetAt(entry, 2))
+            assertEquals(target, saved.sections.single { it.title == label }.blockIndex)
+        }
+        val quoted = blocks.single { it.text.startsWith("Lee:") }
+        assertTrue(quoted.isQuote)
+        assertFalse(blocks.last().isQuote)
+        val speech = buildSpeechSegments(blocks)
+        assertTrue(speech.single { it.text.startsWith("Lee:") }.isQuote)
+        assertFalse(speech.any { it.text.startsWith("Table of Contents") })
+        assertEquals(1, speech.count { it.text == "Methods." })
+        assertEquals(1, speech.count { it.text == "Results." })
+        assertEquals("https://letters.substack.com/authors/lee", quoted.links.single().url)
+        assertEquals(listOf("Their assessment:", quoted.text, "Result: 6", "The final score was independently verified."),
+            blocks.dropWhile { it.text != "Their assessment:" }.take(4).map { it.text })
+        val text = buildDocumentSummarySource(saved)
+        assertTrue(text.contains("In summary: The rise in water level was confirmed."))
+        assertTrue(text.contains("before the ice melted."))
+        assertNull(saved.sectionTargetAt(blocks.indexOf(quoted), 1))
+    }
+
+    @Test fun speechOptionsAreIndependentAndSurviveReopeningSettings() {
+        val settings = SpeechSettingsRepository(app)
+        assertTrue(settings.quoteNarration())
+        assertTrue(settings.smartSkipping())
+        settings.saveQuoteNarration(false)
+        assertFalse(SpeechSettingsRepository(app).quoteNarration())
+        assertTrue(SpeechSettingsRepository(app).smartSkipping())
+        settings.saveSmartSkipping(false)
+        assertFalse(SpeechSettingsRepository(app).smartSkipping())
+    }
+
+    @Test fun aLaterQuotationContainingAnEarlierSentenceKeepsItsNewTextAndLinks() {
+        val repeated = "The river rose steadily after the storms in the northern counties."
+        val html = """
+            <article><h1>Field notes</h1><div class="body markup">
+            <p>$repeated</p>
+            <p>The team returned in spring and made a detailed survey of the valley.</p>
+            <blockquote><p><a href="/lee">Lee</a> describes the <a href="/record">record</a>:
+            "$repeated" This was unexpected given the dry winter.</p></blockquote>
+            <p>Work on the second channel will begin later in the year.</p></div></article>
+        """.trimIndent()
+        val blocks = ReaderDocumentLoader(app).loadFromHtml(html, url).bodyBlocks
+        assertEquals(2, blocks.count { it.text.contains(repeated) })
+        val quote = blocks.single { it.text.startsWith("Lee describes") }
+        assertTrue(quote.text.endsWith("given the dry winter."))
+        assertEquals(listOf("Lee" to "https://example.org/lee", "record" to "https://example.org/record"),
+            quote.links.map { quote.text.substring(it.start, it.end) to it.url })
+    }
 
     @Test fun htmlKeepsOnlyTheLinkedOccurrencesWithTheirOwnDestinations() {
         val html = """

@@ -8,7 +8,8 @@ internal fun textRevision(blocks: List<ReaderBlock>, firstBodyIndex: Int): Strin
     val hash = MessageDigest.getInstance("SHA-256")
     hash.update("$firstBodyIndex:".toByteArray())
     for (block in blocks) {
-        hash.update(block.type.ordinal.toByte())
+        // A refreshed article may now distinguish quotations without changing the words.
+        hash.update((block.type.ordinal + if (block.isQuote) 128 else 0).toByte())
         hash.update("${block.text.length}:".toByteArray())
         hash.update(block.text.toByteArray())
     }
@@ -38,9 +39,12 @@ internal fun ReaderDocument.reconcileWith(saved: ReaderDocument?): ReaderDocumen
     if (blocks.indices.any { blocks[it].text != saved.blocks[it].text || blocks[it].type != saved.blocks[it].type }) {
         return restoreReportsFrom(saved)
     }
-    // A second capture may supply the same paragraph without the original URL spans.
+    // A plain capture can lose the markup of an otherwise identical paragraph.
     val restored = copy(
-        blocks = blocks.mapIndexed { index, block -> if (block.links.isEmpty()) saved.blocks[index] else block },
+        blocks = blocks.mapIndexed { index, block ->
+            val previous = saved.blocks[index]
+            block.copy(links = block.links.ifEmpty { previous.links }, isQuote = block.isQuote || previous.isQuote)
+        },
         presentation = presentation ?: saved.presentation,
         cleanupDiagnostics = cleanupDiagnostics ?: saved.cleanupDiagnostics
     ).restoreReportsFrom(saved)

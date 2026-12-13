@@ -178,6 +178,8 @@ internal fun shouldPreferCapturedBrowserPage(
         return false
     }
 
+    if (isSubstackPostUrl(currentUrl)) return false
+
     if (shouldPreferBrowserRenderedCaptureForUrl(currentUrl)) {
         return combinedBlockCount >= 2 && combinedChars >= 240
     }
@@ -242,6 +244,8 @@ internal fun shouldReusePlaybackForCapture(
     if (!state.hasSegments || currentDocumentId.isBlank()) {
         return false
     }
+    // An old screen-only copy of this very post may be the one being repaired.
+    if (!state.isSpeaking && currentUrl != null && isSubstackPostUrl(currentUrl)) return false
     return when (mode) {
         CaptureMode.PLAY_LATER -> false
         // The explicit action targets the visible page. If identity is uncertain
@@ -1123,6 +1127,11 @@ class ReadAccessibilityService : AccessibilityService() {
         currentUrl: String,
         sessionBlocks: List<String> = emptyList()
     ): BrowserOpenFallbackCapture? {
+        // We already walked the exposed tree. For a structured post use that
+        // snapshot as the offline backup without walking the browser again.
+        if (isSubstackPostUrl(currentUrl)) {
+            buildBrowserFallbackCaptureFromBlocks(currentUrl, sessionBlocks)?.let { return it }
+        }
         val contentRoot = findBestScrollableNode(root)
         val visibleBlocks = try {
             trimBrowserFallbackBlocks(
@@ -1402,7 +1411,8 @@ class ReadAccessibilityService : AccessibilityService() {
             "comments", "reply", "notifications", "open in app", "view all",
             "download app", "sign up for", "more from"
         )
-        if (normalized.length <= 48 && noisyPrefixLabels.any { lower.startsWith(it) }) {
+        if (normalized.length <= 48 && !isShortArticleSentence(normalized) &&
+            noisyPrefixLabels.any { lower == it || lower.startsWith("$it ") || lower.startsWith("$it:") }) {
             return false
         }
 
@@ -1432,16 +1442,16 @@ class ReadAccessibilityService : AccessibilityService() {
         // prose test used during merging before judging its length in isolation.
         if (node.isClickable && looksLikeProseLinkedSpan(normalized)) return true
 
-        if (normalized.length < 36 && wordCount < 6 && !isHeading) {
+        if (normalized.length >= 52 || wordCount >= 8 ||
+            (wordCount >= 6 && (!node.isClickable || endsLikeWebSentence(normalized)))) {
+            return true
+        }
+        if (!isHeading && wordCount < 6) {
             return if (node.isClickable) {
                 looksLikeInlineLinkedAccessibilityText(normalized)
             } else {
                 looksLikeInlineArticleAccessibilityText(normalized)
             }
-        }
-
-        if (wordCount >= 8 || normalized.length >= 52 || (wordCount >= 6 && endsLikeWebSentence(normalized))) {
-            return true
         }
 
         if (isHeading || looksLikeCapturedTitle(normalized)) {
@@ -2031,7 +2041,7 @@ private fun looksLikeBrowserFallbackTerminalBoundaryBlock(text: String): Boolean
     }
 
     // A full sentence that mentions footer phrases is article prose.
-    if (normalized.length > 40 && endsLikeWebSentence(normalized)) {
+    if (endsLikeWebSentence(normalized)) {
         return false
     }
 
@@ -2064,6 +2074,9 @@ private fun looksLikeBrowserFallbackTerminalBoundaryBlock(text: String): Boolean
     return terminalTokens.count { normalized.contains(it) } >= 2
 }
 
+private fun isShortAccessibilityProse(text: String) =
+    isShortArticleSentence(text) || hasUncasedProse(text)
+
 private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
     val normalized = text.replace(Regex("\\s+"), " ").trim()
     if (normalized.length !in 2..72) return false
@@ -2075,7 +2088,7 @@ private fun looksLikeInlineLinkedAccessibilityText(text: String): Boolean {
     if (lower.trimEnd('.', '!', '?') in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
-    if (isSingleWordArticleSentence(normalized)) return true
+    if (isShortAccessibilityProse(normalized)) return true
 
     val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
     if (wordCount !in 1..6) {
@@ -2103,10 +2116,10 @@ private fun looksLikeInlineArticleAccessibilityText(text: String): Boolean {
         "previous", "open", "close", "save", "follow", "subscribe", "like", "repost",
         "related", "recommended", "more", "view all"
     )
-    if (lower.trimEnd('.', '!', '?') in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
+    if (lower in blockedLabels || looksLikeAccessibilityUiJunkText(normalized)) {
         return false
     }
-    if (isSingleWordArticleSentence(normalized)) return true
+    if (isShortAccessibilityProse(normalized)) return true
 
     val wordCount = normalized.split(Regex("\\s+")).count { it.isNotBlank() }
     if (wordCount !in 1..6) {
@@ -2327,7 +2340,7 @@ internal fun repairSplitSentenceAccessibilityBlocks(blocks: List<String>): List<
             (previousLast.isLowerCase() || previousLast == ',')
         val startsLowercase = block.firstOrNull()?.isLowerCase() == true
         val nextStartsLowercase = blocks.getOrNull(index + 1)?.firstOrNull()?.isLowerCase() == true
-        val endsMidSentence = block.lastOrNull()?.let { it != '.' && it != '!' && it != '?' } == true
+        val endsMidSentence = !endsLikeWebSentence(block)
         val shortSpanShape = block.length in 3..72 &&
             block.split(' ').count { it.isNotBlank() } <= 6
         val looksLikeBridgingSpan = nextStartsLowercase &&
@@ -2453,7 +2466,7 @@ internal fun shouldMergeAccessibilityBlocks(
         return false
     }
 
-    val previousEndsSentence = previous.text.endsWith(".") || previous.text.endsWith("?") || previous.text.endsWith("!")
+    val previousEndsSentence = endsLikeWebSentence(previous.text)
     val nextStartsLowercase = next.text.firstOrNull()?.isLowerCase() == true
     if (!previousEndsSentence) {
         return true
@@ -2539,7 +2552,7 @@ internal fun looksLikeNoisyAccessibilityBlock(block: AccessibilityTextBlock): Bo
         "show more replies",
         "open in app", "download app", "view all", "copy link"
     )
-    if (badPatterns.any { lower == it || (text.length <= 64 && lower.startsWith("$it ")) }) {
+    if (badPatterns.any { lower == it || (text.length <= 64 && lower.startsWith("$it ") && !isShortArticleSentence(text)) }) {
         return true
     }
     if (looksLikeAccessibilityUiJunkText(text)) {
@@ -2741,7 +2754,8 @@ private fun shouldKeepLeadingAccessibilityBlock(block: AccessibilityTextBlock): 
         return false
     }
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
-    return block.isHeading || looksLikeCapturedTitle(normalized) || (normalized.length >= 40 && wordCount >= 6 && !block.isClickable)
+    return block.isHeading || looksLikeCapturedTitle(normalized) ||
+        (!block.isClickable && ((normalized.length >= 40 && wordCount >= 6) || isShortAccessibilityProse(normalized)))
 }
 
 private fun shouldKeepTrailingAccessibilityBlock(block: AccessibilityTextBlock): Boolean {
@@ -2750,7 +2764,7 @@ private fun shouldKeepTrailingAccessibilityBlock(block: AccessibilityTextBlock):
         return false
     }
     val wordCount = normalized.split(' ').count { it.isNotBlank() }
-    return !block.isClickable && (normalized.length >= 60 || wordCount >= 10)
+    return !block.isClickable && (normalized.length >= 60 || wordCount >= 10 || isShortAccessibilityProse(normalized))
 }
 
 private fun looksLikeSeparateUiBlock(text: String): Boolean {
@@ -2776,7 +2790,7 @@ private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
         "jot something down", "discussion about this post", "read in app", "open in the app",
         "media", "credit", "credit...", "site index", "site map", "give the times", "skip advertisement"
     )
-    if (lower.trimEnd('.', '!', '?') in exactLabels || isPublicationActionLabel(lower)) {
+    if (isActionLabel(lower, exactLabels)) {
         return true
     }
 
@@ -2806,9 +2820,6 @@ private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
         "site information navigation",
         "give the times",
         "see more on:",
-        "contact us",
-        "site map",
-        "subscriptions",
         "t brand studio",
         "nytco",
         "photo by ",
@@ -2820,7 +2831,8 @@ private fun looksLikeAccessibilityUiJunkText(text: String): Boolean {
         "video by ",
         "source: "
     )
-    if (prefixLabels.any { lower.startsWith(it) }) {
+    if (prefixLabels.any { lower.startsWith(it) } ||
+        (!endsLikeWebSentence(normalized) && listOf("contact us", "site map", "subscriptions").any { lower.startsWith(it) })) {
         return true
     }
 

@@ -41,7 +41,8 @@ data class ReaderDocument(
     val presentation: ReaderPresentation? = null,
     val cleanupDiagnostics: CleanupRunDiagnostics? = null,
     val summary: ReaderSummary? = null,
-    val junkReports: Map<Int, JunkReason> = emptyMap()
+    val junkReports: Map<Int, JunkReason> = emptyMap(),
+    val hasStructuredPostBody: Boolean = false
 ) {
     internal val unfilteredBlocks get() = presentation?.blocks ?: blocks
     val displayBlocks by lazy {
@@ -51,7 +52,22 @@ data class ReaderDocument(
     }
     internal val opening by lazy { resolveReaderOpening(title, unfilteredBlocks, kind, sourceLabel) }
     internal val bodyBlocks get() = displayBlocks.subList(opening.firstBodyIndex, displayBlocks.size)
+    internal val sections by lazy {
+        bodyBlocks.mapIndexedNotNull { index, block ->
+            if (block.type != ReaderBlockType.Heading || block.text.isBlank() || block.isContentsHeading()) null
+            else ReaderSection(opening.firstBodyIndex + index, block.text.trim())
+        }
+    }
     internal val revision by lazy { textRevision(displayBlocks, opening.firstBodyIndex) }
+}
+
+// Indices stay in displayBlocks coordinates, like bookmarks and speech segments.
+internal data class ReaderSection(val blockIndex: Int, val title: String)
+
+internal fun ReaderBlock.isContentsHeading(): Boolean {
+    val label = text.trim().removeSuffix(":")
+    return type == ReaderBlockType.Heading &&
+        (label.equals("Table of Contents", true) || label.equals("Contents", true))
 }
 
 data class ReaderPresentation(
@@ -178,7 +194,8 @@ data class CacheClearResult(
 data class ReaderBlock(
     val type: ReaderBlockType,
     val text: String,
-    val links: List<ReaderLink> = emptyList()
+    val links: List<ReaderLink> = emptyList(),
+    val isQuote: Boolean = false
 )
 
 enum class ReaderBlockType {

@@ -4,9 +4,12 @@ package org.read.mobile
 // the moment a document finishes, but only the app (ViewModel) can open
 // documents, so the ViewModel registers a provider here while it is alive. If
 // the app process has no ViewModel, playback simply stops at the end.
+internal typealias NextDocumentProvider =
+    suspend (finishedDocumentId: String, prepare: suspend (ReaderDocument) -> Unit) -> ReaderDocument?
+
 internal object ReaderListeningQueue {
     @Volatile
-    var nextDocumentProvider: (suspend (finishedDocumentId: String) -> ReaderDocument?)? = null
+    var nextDocumentProvider: NextDocumentProvider? = null
 }
 
 // Candidates in the order they appear on the "To read" screen: the unfinished

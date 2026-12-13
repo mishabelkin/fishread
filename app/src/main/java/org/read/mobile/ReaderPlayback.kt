@@ -32,7 +32,8 @@ data class SpeechSegment(
     val blockIndex: Int,
     val startOffset: Int,
     val endOffset: Int,
-    val sentenceStartOffset: Int = startOffset
+    val sentenceStartOffset: Int = startOffset,
+    val isQuote: Boolean = false
 )
 
 private const val ESTIMATED_TTS_WORDS_PER_MINUTE_AT_1X = 170f
@@ -61,6 +62,7 @@ object ReaderPlaybackStore {
     private var segments: List<SpeechSegment> = emptyList()
     private var sourceBlocks = emptyList<ReaderBlock>()
     private var sourceFirstBlock = 0
+    private var segmentSmartSkipping = true
     private var segmentRulesRevision = 0L
     private var cumulativeSegmentUnits: IntArray = intArrayOf(0)
     private var cumulativeSegmentWordUnits: IntArray = intArrayOf(0)
@@ -118,26 +120,30 @@ object ReaderPlaybackStore {
         }
     }
 
-    fun loadDocument(document: ReaderDocument, repository: ReaderStorageRepository? = null) {
+    fun loadDocument(document: ReaderDocument, repository: ReaderStorageRepository? = null,
+                     smartSkipping: Boolean = true) {
         // A headline-only capture still has something to read: the panel title.
         val first = document.opening.firstBodyIndex.coerceAtMost(document.displayBlocks.lastIndex.coerceAtLeast(0))
         loadDocument(document.sourceLabel, document.opening.headline ?: document.title,
             document.displayBlocks.subList(first, document.displayBlocks.size), first,
-            repository?.speechCheckpoints(document.sourceLabel, document), document.revision)
+            repository?.speechCheckpoints(document.sourceLabel, document), document.revision, smartSkipping)
     }
 
     internal fun loadDocument(documentId: String, title: String, blocks: List<ReaderBlock>, firstBlockIndex: Int = 0,
                               positions: SpeechCheckpoints? = null,
-                              revision: String = textRevision(blocks, firstBlockIndex)) {
+                              revision: String = textRevision(blocks, firstBlockIndex),
+                              smartSkipping: Boolean = true) {
         synchronized(lock) {
             val current = _uiState.value
             if (current.currentDocumentId == documentId && current.documentRevision == revision && segments.isNotEmpty()) {
                 return
             }
 
-            if (current.isSpeaking) markPaused() else checkpointLocked(current)
+            // A revision changes the speech plan, not the listener's play/pause intent.
+            if (current.isSpeaking && current.currentDocumentId != documentId) markPaused()
+            else checkpointLocked(current)
             checkpoints = positions
-            rebuildSpeechSegments(blocks, firstBlockIndex)
+            rebuildSpeechSegments(blocks, firstBlockIndex, smartSkipping)
             val checkpoint = positions?.readCheckpoint()
             pausedAtMs = checkpoint?.pausedAtMs
             val saved = checkpoint?.place
@@ -193,31 +199,37 @@ object ReaderPlaybackStore {
             if (segments.isNotEmpty()) {
                 return
             }
-            rebuildSpeechSegments(blocks, 0)
+            rebuildSpeechSegments(blocks, 0, segmentSmartSkipping)
             setUiStateLocked { it.copy(hasSegments = segments.isNotEmpty()) }
         }
     }
 
-    private fun rebuildSpeechSegments(blocks: List<ReaderBlock>, firstBlock: Int) {
+    private fun rebuildSpeechSegments(blocks: List<ReaderBlock>, firstBlock: Int, smartSkipping: Boolean) {
         sourceBlocks = blocks
         sourceFirstBlock = firstBlock
         segmentRulesRevision = UserPronunciationRules.revision
-        segments = buildSpeechSegments(blocks, firstBlock)
+        segmentSmartSkipping = smartSkipping
+        segments = buildSpeechSegments(blocks, firstBlock, smartSkipping)
         rebuildSegmentCaches()
     }
 
     // Replan at a queue flush, never under a queued engine callback. Re-anchor
     // by document position because edits can merge or split earlier sentences.
-    internal fun refreshPronunciationBoundaries() = synchronized(lock) {
-        if (segmentRulesRevision == UserPronunciationRules.revision) return@synchronized
+    internal fun refreshSpeechPlan(smartSkipping: Boolean) = synchronized(lock) {
+        if (segmentRulesRevision == UserPronunciationRules.revision &&
+            segmentSmartSkipping == smartSkipping) return@synchronized
         val state = _uiState.value
-        val previous = segments.getOrNull(state.currentSegmentIndex) ?: return@synchronized
-        val position = previous.startOffset + state.currentCharOffset
-        rebuildSpeechSegments(sourceBlocks, sourceFirstBlock)
-        val index = indexForBlockAndOffset(previous.blockIndex, position)
-        val segment = segments.getOrNull(index) ?: return@synchronized
-        val offset = (position - segment.startOffset).coerceIn(0, segment.text.length)
-        setUiStateLocked { it.copy(currentSegmentIndex = index, currentCharOffset = offset, currentCharEnd = offset) }
+        val previous = segments.getOrNull(state.currentSegmentIndex)
+        val position = (previous?.startOffset ?: 0) + state.currentCharOffset
+        rebuildSpeechSegments(sourceBlocks, sourceFirstBlock, smartSkipping)
+        val index = previous?.let { indexForBlockAndOffset(it.blockIndex, position) } ?: 0
+        val segment = segments.getOrNull(index)
+        val offset = if (segment != null && segment.blockIndex == previous?.blockIndex &&
+            position in segment.startOffset until segment.endOffset) {
+            (position - segment.startOffset).coerceAtMost(segment.text.lastIndex)
+        } else 0
+        setUiStateLocked { it.copy(currentSegmentIndex = index, currentCharOffset = offset,
+            currentCharEnd = offset, hasSegments = segments.isNotEmpty()) }
     }
 
     fun clearStatus() {
@@ -303,8 +315,8 @@ object ReaderPlaybackStore {
 
             val selectedSegment = segments[selectedIndex]
             val maxOffset = (selectedSegment.text.length - 1).coerceAtLeast(0)
-            val offsetWithinSegment = (clampedOffset - selectedSegment.startOffset)
-                .coerceIn(0, maxOffset)
+            val offsetWithinSegment = if (selectedSegment.blockIndex == blockIndex)
+                (clampedOffset - selectedSegment.startOffset).coerceIn(0, maxOffset) else 0
 
             setUiStateLocked {
                 it.copy(
@@ -347,11 +359,7 @@ object ReaderPlaybackStore {
         }
     }
 
-    fun playbackTextForSegment(index: Int): String? {
-        synchronized(lock) {
-            return segments.getOrNull(index)?.text?.takeIf { it.isNotBlank() }
-        }
-    }
+    internal fun segmentAt(index: Int): SpeechSegment? = synchronized(lock) { segments.getOrNull(index) }
 
     fun indexForBlock(blockIndex: Int): Int {
         synchronized(lock) {
@@ -590,59 +598,43 @@ object ReaderPlaybackStore {
     }
 }
 
-fun buildSpeechSegments(blocks: List<ReaderBlock>, firstBlockIndex: Int = 0): List<SpeechSegment> {
-    var skipBackMatter = false
+fun buildSpeechSegments(
+    blocks: List<ReaderBlock>,
+    firstBlockIndex: Int = 0,
+    smartSkipping: Boolean = true
+): List<SpeechSegment> {
+    val skipped = if (smartSkipping) skippedSpeechBlocks(blocks) else null
     return buildList {
         blocks.forEachIndexed { relativeIndex, block ->
+            if (skipped?.get(relativeIndex) == true ||
+                block.type == ReaderBlockType.Metadata || block.type == ReaderBlockType.Footnote) return@forEachIndexed
             val index = firstBlockIndex + relativeIndex
-            when (block.type) {
-                ReaderBlockType.Heading -> {
-                    val heading = block.text.trim()
-                    if (heading.isBlank()) {
-                        return@forEachIndexed
-                    }
-                    if (isReferenceSectionHeading(heading)) {
-                        skipBackMatter = true
-                        return@forEachIndexed
-                    }
-                    if (skipBackMatter) {
-                        return@forEachIndexed
-                    }
-                    add(
-                        SpeechSegment(
-                            text = if (heading.last() in ".!?") heading else "$heading.",
-                            blockIndex = index,
-                            startOffset = 0,
-                            endOffset = heading.length
-                        )
-                    )
-                }
+            val text = if (smartSkipping) maskSpokenAddresses(block.text) else block.text
+            if (text.none(Char::isLetterOrDigit)) return@forEachIndexed
+            if (block.type == ReaderBlockType.Heading) {
+                val heading = text.trim()
+                val start = text.indexOfFirst { !it.isWhitespace() }
+                add(SpeechSegment(if (heading.last() in ".!?") heading else "$heading.",
+                    index, start, start + heading.length, isQuote = block.isQuote))
+                return@forEachIndexed
+            }
 
-                ReaderBlockType.Paragraph -> {
-                    if (skipBackMatter) {
-                        return@forEachIndexed
-                    }
-                    val text = block.text.trim()
-                    if (text.isBlank()) {
-                        return@forEachIndexed
-                    }
-                    splitParagraphForSpeech(text).forEach { slice ->
-                        val cleaned = cleanSpeechTextForPlayback(slice.text)
-                        if (cleaned.isNotBlank()) {
-                            add(
-                                SpeechSegment(
-                                    text = cleaned,
-                                    blockIndex = index,
-                                    startOffset = slice.startOffset,
-                                    endOffset = slice.endOffset,
-                                    sentenceStartOffset = slice.sentenceStartOffset
-                                )
-                            )
+            val hasAddressMask = text != block.text
+            val quotes = if (block.isQuote) emptyList() else quotedPassages(text)
+            splitParagraphForSpeech(text).forEach { slice ->
+                val cleaned = cleanSpeechTextForPlayback(slice.text, preserveGaps = hasAddressMask)
+                if (cleaned.isNotBlank()) {
+                    add(SpeechSegment(
+                        text = cleaned,
+                        blockIndex = index,
+                        startOffset = slice.startOffset,
+                        endOffset = slice.endOffset,
+                        sentenceStartOffset = slice.sentenceStartOffset,
+                        isQuote = block.isQuote || quotes.any {
+                            slice.startOffset in it && slice.endOffset - 1 in it
                         }
-                    }
+                    ))
                 }
-
-                ReaderBlockType.Metadata, ReaderBlockType.Footnote -> Unit
             }
         }
     }
@@ -664,26 +656,25 @@ private fun splitParagraphForSpeech(
     text: String,
     maxChunkLength: Int = MAX_SPEECH_SEGMENT_CHARS
 ): List<SpeechSlice> {
-    val normalized = text.replace(Regex("\\s+"), " ").trim()
-    if (normalized.isBlank()) {
+    if (text.isBlank()) {
         return emptyList()
     }
 
-    // The protected copy has the same length as `normalized`, so match ranges map
+    // The protected copy has the same length as `text`, so match ranges map
     // directly back onto the original text.
-    val protectedNormalized = speechBoundaryMask(normalized)
+    val boundaryMask = speechBoundaryMask(text)
     val sentenceRanges = mutableListOf<IntRange>()
     var sentenceStart = 0
-    SPEECH_SENTENCE_END_REGEX.findAll(protectedNormalized).forEach { match ->
+    SPEECH_SENTENCE_END_REGEX.findAll(boundaryMask).forEach { match ->
         sentenceRanges += sentenceStart until match.range.last + 1
         sentenceStart = match.range.last + 1
     }
-    if (sentenceStart < normalized.length) {
-        sentenceRanges += sentenceStart until normalized.length
+    if (sentenceStart < text.length) {
+        sentenceRanges += sentenceStart until text.length
     }
     val sentences = sentenceRanges
         .mapNotNull { range ->
-            val rawSlice = normalized.substring(range.first, range.last + 1)
+            val rawSlice = text.substring(range.first, range.last + 1)
             val sentenceText = rawSlice.trim()
             if (sentenceText.isBlank()) {
                 null
@@ -701,9 +692,9 @@ private fun splitParagraphForSpeech(
     if (sentences.isEmpty()) {
         return listOf(
             SpeechSlice(
-                text = normalized,
+                text = text,
                 startOffset = 0,
-                endOffset = normalized.length
+                endOffset = text.length
             )
         )
     }
@@ -711,16 +702,16 @@ private fun splitParagraphForSpeech(
     return sentences.flatMap { sentence ->
         if (sentence.text.length > maxChunkLength) {
             splitSpeechSliceByLength(sentence,
-                protectedNormalized.substring(sentence.startOffset, sentence.endOffset), maxChunkLength)
+                boundaryMask.substring(sentence.startOffset, sentence.endOffset), maxChunkLength)
         } else {
             listOf(sentence)
         }
     }.ifEmpty {
         listOf(
             SpeechSlice(
-                text = normalized,
+                text = text,
                 startOffset = 0,
-                endOffset = normalized.length
+                endOffset = text.length
             )
         )
     }
@@ -790,7 +781,7 @@ private fun preferredSpeechChunkEnd(
 // contain an abbreviation dot followed by a separate grammatical mark.
 private val REDUNDANT_SPEECH_PUNCTUATION = Regex("""([,;:!?]|(?<![a-zA-Z]\.[a-zA-Z])(?<![a-zA-Z]\. [a-zA-Z])\.)(?:\s*[,.;:!?])+""")
 
-private fun cleanSpeechTextForPlayback(text: String): String {
+private fun cleanSpeechTextForPlayback(text: String, preserveGaps: Boolean): String {
     if (text.isBlank()) {
         return ""
     }
@@ -809,34 +800,14 @@ private fun cleanSpeechTextForPlayback(text: String): String {
     }
 
     cleaned = cleaned
-        .replace(Regex("""\s+([,.;:!?])"""), "$1")
         .replace(REDUNDANT_SPEECH_PUNCTUATION, "$1")
         .replace(Regex("""\(\s*\)"""), "")
         .replace(Regex("""\[\s*]"""), "")
-        .replace(Regex("""\s{2,}"""), " ")
         .trim()
+    if (!preserveGaps) cleaned = cleaned.replace(Regex("""\s+([,.;:!?])"""), "$1")
+        .replace(Regex("""\s{2,}"""), " ")
 
     return cleaned.takeIf { it.any(Char::isLetterOrDigit) }.orEmpty()
-}
-
-private fun isReferenceSectionHeading(text: String): Boolean {
-    val normalized = text
-        .lowercase()
-        .replace(Regex("""^[0-9ivxlcdm.\-\s]+"""), "")
-        .replace(Regex("""[^a-z\s]"""), " ")
-        .replace(Regex("""\s+"""), " ")
-        .trim()
-
-    return normalized in setOf(
-        "references",
-        "reference list",
-        "bibliography",
-        "works cited",
-        "citations",
-        "references and notes",
-        "notes and references",
-        "literature cited"
-    )
 }
 
 private fun looksLikeCitationParenthetical(content: String): Boolean {

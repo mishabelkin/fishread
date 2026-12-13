@@ -103,6 +103,66 @@ class ReaderLinkedContentRegressionTest {
         assertEquals(expected, trimBrowserFallbackBlocks(captured))
     }
 
+    private val shortParagraphs = listOf(
+        "The observations in the first report were independently checked by several teams working in different cities across the country.",
+        "The spokesperson declined to comment.",
+        "Die Unternehmenssprecherin widersprach ausdrücklich.",
+        "Представитель отказался комментировать.",
+        "Terms of the deal weren't disclosed.",
+        "Privacy matters to everyone.",
+        "Related research is underway.",
+        "Comments were mixed.",
+        "Shareholders overwhelmingly approved the merger.",
+        "Subscriptions rose 12% in the quarter, the company said.",
+        "More.", "Next.", "Save.", "Home.", "Back.", "Open.", "Close.",
+        "事情并非如此。", "状況は変わった。", "هل هذا صحيح؟", "זה לא נכון.", "यह सच नहीं है।",
+        "«Ce n'est pas vrai.»", "„So ist es nicht.“",
+        "报告指出，市场仍在变化。", "วันนี้ อากาศดีมาก",
+        "The investigators agreed to publish all the results and make their full set of measurements available at the end of the year."
+    )
+
+    @Test
+    @Config(sdk = [28])
+    fun chromeKeepsShortParagraphsInOrderWithoutNavigationLabels() {
+        val root = accessibilityNode("")
+        val labels = shortParagraphs.take(2) + listOf("More", "Next", "Privacy Policy", "Share!") + shortParagraphs.drop(2)
+        labels.forEachIndexed { index, text ->
+            val child = accessibilityNode(text, clickable = index in 2..5)
+            child.setBoundsInScreen(Rect(20, 100 + index * 150, 950, 180 + index * 150))
+            shadowOf(root).addChild(child)
+        }
+        val captured = ReadAccessibilityService().extractCapturedBlocks(root, visibleOnly = false, preserveSourceOrder = true)
+        val cleaned = trimBrowserFallbackBlocks(captured)
+        assertEquals(shortParagraphs, cleaned)
+        val article = loader.loadFromPlainText(cleaned.joinToString("\n\n"), "Results", "https://example.org/results")
+        assertEquals(shortParagraphs, article.blocks.map { it.text })
+    }
+
+    @Test
+    fun htmlKeepsShortParagraphsAcrossScripts() {
+        val body = shortParagraphs.joinToString("") { "<p>$it</p>" }
+        val text = extract("<article>$body</article>")
+        assertEquals(shortParagraphs, text.lines().dropWhile { it != shortParagraphs.first() })
+    }
+
+    @Test
+    fun nestedContentIsReadOnceWithTheOriginalLink() {
+        val document = loader.loadFromHtml("""
+            <html><head><title>Field notes</title></head><body><article class="story-body">
+              <p>${shortParagraphs.first()}</p>
+              <ul><li>Start the experiment.<ul><li>Check the <a href="/protocol">original protocol</a> first.</li></ul></li></ul>
+              <blockquote>Our notes follow.<blockquote><p>There was no change during the first week.</p></blockquote></blockquote>
+              <p>${shortParagraphs.last()}</p>
+            </article></body></html>
+        """.trimIndent(), "https://example.org/notes")
+        val text = document.blocks.joinToString(" ") { it.text }
+        for (phrase in listOf("Start the experiment.", "Check the original protocol first.",
+            "Our notes follow.", "There was no change during the first week.")) {
+            assertEquals(text, 1, text.windowed(phrase.length).count { it == phrase })
+        }
+        assertEquals("https://example.org/protocol", document.blocks.flatMap { it.links }.single().url)
+    }
+
     @Test
     fun inlineWordsAreNotClassifiedAsStandaloneControls() {
         for (container in listOf("class='story-body'", "data-testid='post-content'")) {
